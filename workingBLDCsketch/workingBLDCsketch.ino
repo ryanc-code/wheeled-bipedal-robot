@@ -18,6 +18,15 @@ MagneticSensorI2C sensorRight = MagneticSensorI2C(AS5600_I2C);
 Commander command = Commander(Serial);
 MPU6050 mpu(Wire);
 
+float state[] = {0.0, 0.0, 0.0, 0.0};
+float pid_state[] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+float Kpp = -0.02;
+float Kip = 0.0;
+float Kdp = -0.01;
+float Kpa = 0.3;
+float Kia = 0.001;
+float Kda = 0.002;
+
 //motor commander 
 void doTargetR(char* cmd) { command.scalar(&motorRight.target, cmd); }
 void doLimitR(char* cmd) { command.scalar(&motorRight.voltage_limit, cmd); }
@@ -31,11 +40,18 @@ void onPIDL(char* cmd){ command.pid(&motorLeft.PID_velocity, cmd); }
 void onLPFL(char* cmd){ command.lpf(&motorLeft.LPF_velocity, cmd); }
 void onMotion(char* cmd){ command.motion(&motorRight, cmd); }
 
+// PID commander
+void onKpp(char* cmd) { command.scalar(&Kpp, cmd); }
+void onKip(char* cmd) { command.scalar(&Kip, cmd); }
+void onKdp(char* cmd) { command.scalar(&Kdp, cmd); }
+void onKpa(char* cmd) { command.scalar(&Kpa, cmd); }
+void onKia(char* cmd) { command.scalar(&Kia, cmd); }
+void onKda(char* cmd) { command.scalar(&Kda, cmd); }
+
 const float Kt = (60/(2*PI))/100.0;
 float offsetL;
 float offsetR;
-float state[] = {0.0, 0.0, 0.0, 0.0};
-float pid_state[] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
 float controller(MagneticSensorI2C &sensorL, MagneticSensorI2C &sensorR, MPU6050 &mpu, float target_x) {
   float theta = state[0];
   float theta_dot = state[1];
@@ -51,12 +67,7 @@ float controller(MagneticSensorI2C &sensorL, MagneticSensorI2C &sensorR, MPU6050
   // float Kpp = -.14;
   // float Kip = 0.0;
   // float Kdp = -0.055;
-  float Kpp = 0.0;
-  float Kip = 0.0;
-  float Kdp = 0.0;
-  float Kpa = 0.40;
-  float Kia = 0.0;
-  float Kda = 0.0;
+
   
   float dt = (micros() - last_timestamp) / 1e6;
   if (last_timestamp == 0) {
@@ -64,25 +75,31 @@ float controller(MagneticSensorI2C &sensorL, MagneticSensorI2C &sensorR, MPU6050
     return 0.0;
   }
   float error_pos = target_x - x;
-
+  // P, position term
   float Pp = Kpp * error_pos;
+  // Integral term, position
   pid_state[1] = pos_integral + (error_pos * dt);
   float Ip = Kip * pid_state[1];
-  float raw_dp = (error_pos - prev_pos_error) / dt;
 
+  // LPF for position
+  float raw_dp = (error_pos - prev_pos_error) / dt;
   float alpha = 0.3;
   pid_state[5] = alpha * raw_dp + (1.0 - alpha) * pid_state[5];
   float Dp = Kdp * (pid_state[5]);
   pid_state[0] = error_pos;
   float target_lean_angle = Pp + Ip + Dp;
+  // Target Angle clamping
   target_lean_angle = max((float)-0.15, min((float)0.15, target_lean_angle));
+
+
   float error_angle = target_lean_angle - theta;
   pid_state[3] = ang_integral + error_angle * dt;
   float Pa = Kpa * error_angle;
   float Ia = Kia * pid_state[3];
-  float raw_da = (error_angle - prev_ang_error) / dt;
+  // float Da = -Kda * mpu.getGyroY();
+  float raw_da = mpu.getGyroY();
   pid_state[6] = alpha * raw_da + (1.0 - alpha) * pid_state[6];
-  float Da = Kda * pid_state[6];
+  float Da = -Kda * pid_state[6];
   pid_state[2] = error_angle;
   float torque = Pa + Ia + Da;
   torque = max((float)-0.06, min((float)0.06, torque));
@@ -251,6 +268,13 @@ void setup() {
   Serial.print(F("I: ")); Serial.println(motorRight.PID_velocity.I);
   Serial.print(F("D: ")); Serial.println(motorRight.PID_velocity.D);
   Serial.print(F("Current LPF Tf: ")); Serial.println(motorRight.LPF_velocity.Tf);
+
+  command.add('1', onKpp, "Kpp");
+  command.add('2', onKip, "Kip");
+  command.add('3', onKdp, "Kdp");
+  command.add('4', onKpa, "Kpa");
+  command.add('5', onKia, "Kia");
+  command.add('6', onKda, "Kda");
   delay(500);
   Serial.println(calculateIw(motorLeft, sensorLeft));
   delay(500);
@@ -324,7 +348,7 @@ void loop() {
   }
   float currentCommand = max((float)-0.5, min((float)0.5, torque / Kt));
   motorLeft.target = -currentCommand;
-  motorRight.target = currentCommand;
+  motorRight.target = -currentCommand;
   // float controller(MagneticSensorI2C &sensorL, MagneticSensorI2C &sensorR, MPU6050 &mpu, float target_x) {
   // state[0] = 
   // static unsigned long lastCheck = 0;
