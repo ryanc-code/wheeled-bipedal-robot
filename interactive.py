@@ -74,10 +74,10 @@ def stacked_textbox(label, key, initial, height=0.032, gap=0.008):
 
 
 stacked_textbox("m (chassis mass, kg)", "m", 0.5)
-stacked_textbox("l (pivot-to-COM, m)", "l", 0.15)
+stacked_textbox("l (pivot-to-COM, m)", "l", 0.087)
 stacked_textbox("I_com (kg*m^2)", "I_com", 0.017)
 stacked_textbox("m_w (wheel mass, kg)", "m_w", 0.2)
-stacked_textbox("r (wheel radius, m)", "r", 0.035)
+stacked_textbox("r (wheel radius, m)", "r", 0.0335)
 
 cursor["y"] -= 0.02  # small gap between sections
 stacked_textbox("Kpp", "Kpp", -0.045)
@@ -146,19 +146,19 @@ def pid_controller(state, t):
     pid_state["prev_error_angle"] = errorA
 
     target_torque = Pa + Ia + Da
-    MAX_TORQUE = 0.2  # N*m - pick based on your real motor's actual sustained capability
+    MAX_TORQUE = 0.10/2  # N*m - pick based on your real motor's actual sustained capability
     target_torque = max(-MAX_TORQUE, min(MAX_TORQUE, target_torque))
     return target_torque
 
 
 def run_simulation_and_plot(event):
     p = sim.params
-    p.m = values["m"]
-    p.l = values["l"]
-    p.I_com = values["I_com"]
-    p.m_w = values["m_w"]
-    p.r = values["r"]
-    p.I_w = 0.5 * p.m_w * p.r ** 2
+    p.m = 0.297
+    p.l = 0.1214
+    p.I_com = 0.00077
+    p.m_w = 0.07 * 2
+    p.r = 0.0335
+    p.I_w = 0.000035 * 2.0
 
     sim.reset()
     pid_state["integral_pos"] = 0.0
@@ -184,13 +184,13 @@ def run_simulation_and_plot(event):
             F = pid_controller(sim.state, sim.t)
         else:
             F = open_loop_controller(sim.state, sim.t)
-
+        sim_torque = F * 2
         hist_t.append(sim.t)
         hist_theta.append(sim.state.theta)
         hist_xc.append(sim.state.x_c)
-        hist_F.append(F)
+        hist_F.append(sim_torque)
 
-        sim.step(F, substeps=4)
+        sim.step(sim_torque, substeps=4)
 
         if not np.isfinite(sim.state.as_array()).all():
             print(f"Simulation diverged at t={sim.t:.3f}s - stopping early.")
