@@ -54,9 +54,9 @@ float controller(MagneticSensorI2C &sensorL, MagneticSensorI2C &sensorR, MPU6050
   float Kpp = 0.0;
   float Kip = 0.0;
   float Kdp = 0.0;
-  float Kpa = 0.80;
+  float Kpa = 0.40;
   float Kia = 0.0;
-  float Kda = 0.1254;
+  float Kda = 0.0;
   
   float dt = (micros() - last_timestamp) / 1e6;
   if (last_timestamp == 0) {
@@ -272,7 +272,7 @@ void setup() {
   
 }
 
-
+float lastTheta = 0.0;
 void loop() {
   if (!latchedFault) {
     bool faultNow = (digitalRead(NFT_PIN_LEFT) == LOW) || (digitalRead(NFT_PIN_RIGHT) == LOW);
@@ -309,6 +309,10 @@ void loop() {
   float velR = sensorRight.getVelocity();
   state[3] = (velL + velR)/2.0;
   state[0] = mpu.getAngleY() * (PI / 180.0); 
+
+  float alpha = 0.2;
+  state[0] = alpha * state[0] + (1.0 - alpha) * lastTheta;
+  lastTheta = state[0];
   state[1] = mpu.getGyroY() * (PI / 180.0);
   float torque = controller(sensorLeft, sensorRight, mpu, 0.0);
   static unsigned long lastPlot = 0;
