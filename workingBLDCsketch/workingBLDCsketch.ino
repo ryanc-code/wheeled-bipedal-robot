@@ -20,9 +20,9 @@ MPU6050 mpu(Wire);
 
 float state[] = {0.0, 0.0, 0.0, 0.0};
 float pid_state[] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-float Kpp = -0.02;
+float Kpp = 0;
 float Kip = 0.0;
-float Kdp = -0.01;
+float Kdp = 0.0;
 float Kpa = 0.3;
 float Kia = 0.001;
 float Kda = 0.002;
@@ -52,6 +52,12 @@ const float Kt = (60/(2*PI))/100.0;
 float offsetL;
 float offsetR;
 
+float lastTheta = 0.0;
+static float vel_last = 0.0;
+static unsigned long lastVelCheck = 0;
+static float lastAngleL = 0.0;
+static float lastAngleR = 0.0;
+
 float controller(MagneticSensorI2C &sensorL, MagneticSensorI2C &sensorR, MPU6050 &mpu, float target_x) {
   float theta = state[0];
   float theta_dot = state[1];
@@ -74,7 +80,7 @@ float controller(MagneticSensorI2C &sensorL, MagneticSensorI2C &sensorR, MPU6050
     pid_state[4] = micros();
     return 0.0;
   }
-  float error_pos = target_x - x;
+  float error_pos = target_x - x_dot;
   // P, position term
   float Pp = Kpp * error_pos;
   // Integral term, position
@@ -83,7 +89,7 @@ float controller(MagneticSensorI2C &sensorL, MagneticSensorI2C &sensorR, MPU6050
 
   // LPF for position
   float raw_dp = (error_pos - prev_pos_error) / dt;
-  float alpha = 0.3;
+  float alpha = 0.25;
   pid_state[5] = alpha * raw_dp + (1.0 - alpha) * pid_state[5];
   float Dp = Kdp * (pid_state[5]);
   pid_state[0] = error_pos;
@@ -97,7 +103,7 @@ float controller(MagneticSensorI2C &sensorL, MagneticSensorI2C &sensorR, MPU6050
   float Pa = Kpa * error_angle;
   float Ia = Kia * pid_state[3];
   // float Da = -Kda * mpu.getGyroY();
-  float raw_da = mpu.getGyroY();
+  float raw_da = mpu.getGyroY() * (PI / 180.0);
   pid_state[6] = alpha * raw_da + (1.0 - alpha) * pid_state[6];
   float Da = -Kda * pid_state[6];
   pid_state[2] = error_angle;
@@ -291,12 +297,15 @@ void setup() {
   sensorRight.update();
   offsetL = sensorLeft.getAngle();
   offsetR = sensorRight.getAngle();
+  lastAngleL = offsetL;
+  lastAngleR = offsetR;
+  
   _delay(1000);
 
   
 }
 
-float lastTheta = 0.0;
+
 void loop() {
   if (!latchedFault) {
     bool faultNow = (digitalRead(NFT_PIN_LEFT) == LOW) || (digitalRead(NFT_PIN_RIGHT) == LOW);
@@ -325,13 +334,25 @@ void loop() {
   sensorRight.update();
   sensorLeft.update();
   
-  float angleL = sensorLeft.getAngle() - offsetL;
-  float angleR = -1.0 * (sensorRight.getAngle() - offsetR);
+  
+  float angleL = -(sensorLeft.getAngle() - offsetL);
+  float angleR = (sensorRight.getAngle() - offsetR);
   float x_c = ((angleL + angleR) / 2.0) * (0.0667 / 2.0);
   state[2] = x_c;
-  float velL = sensorLeft.getVelocity();
-  float velR = sensorRight.getVelocity();
-  state[3] = (velL + velR)/2.0;
+
+  if ((millis() - lastVelCheck) > 8.0) {
+    float velL = (angleL - lastAngleL) / (8.0 / 1000.0);
+    float velR = (angleR - lastAngleR) / (8.0 / 1000.0);
+    const float alphaVel = 0.5;
+    float x_dot = alphaVel * ((velL + velR)/2.0) + ((1.0 - alphaVel) * vel_last);
+    vel_last = x_dot;
+    state[3] = x_dot;
+    lastVelCheck = millis();
+  }
+  lastAngleL = angleL;
+  lastAngleR = angleR;
+
+  
   state[0] = mpu.getAngleY() * (PI / 180.0); 
 
   float alpha = 0.2;
@@ -345,10 +366,14 @@ void loop() {
     Serial.print("theta:"); Serial.print(state[0], 4);
     Serial.print("\tx_c:"); Serial.print(state[2], 4);
     Serial.print("\ttorque:"); Serial.println(torque, 4);
+    Serial.print("\tleftPos:"); Serial.print(angleR, 4);
+    Serial.print("\trightPos:"); Serial.print(angleL, 4);
+    Serial.print("\tx_dot:"); Serial.println(state[3], 4);
   }
   float currentCommand = max((float)-0.5, min((float)0.5, torque / Kt));
-  motorLeft.target = -currentCommand;
-  motorRight.target = -currentCommand;
+  motorLeft.target = currentCommand;
+  // motorLeft.target = 0.5;
+  motorRight.target = currentCommand;
   // float controller(MagneticSensorI2C &sensorL, MagneticSensorI2C &sensorR, MPU6050 &mpu, float target_x) {
   // state[0] = 
   // static unsigned long lastCheck = 0;
@@ -357,19 +382,19 @@ void loop() {
   //   Serial.print(sensorRight.getAngle());
   //   Serial.print("/t sensorLeft Angle: ");
   //   Serial.print(sensorLeft.getAngle());
-  //   Serial.print("sensorRight Vel: "); 
-  //   Serial.print(sensorRight.getVelocity());
-  //   Serial.print("/t sensorLeft Vel: ");
-  //   Serial.print(sensorLeft.getVelocity());
-  //   Serial.print("angleR: "); 
-  //   Serial.print(angleR);
-  //   Serial.print("/t angleL: "); 
-  //   Serial.println(angleL);
+  //   // Serial.print("sensorRight Vel: "); 
+  //   // Serial.print(sensorRight.getVelocity());
+  //   // Serial.print("/t sensorLeft Vel: ");
+  //   // Serial.print(sensorLeft.getVelocity());
+  //   // Serial.print("angleR: "); 
+  //   // Serial.print(angleR);
+  //   // Serial.print("/t angleL: "); 
+  //   // Serial.println(angleL);
 
-  //   //  Serial.print("/tPitch: ");
-  //   // Serial.print(mpu.getAngleX());
-  //   // Serial.print("\tRoll: ");
-  //   // Serial.println(mpu.getAngleY());
+  //   // //  Serial.print("/tPitch: ");
+  //   // // Serial.print(mpu.getAngleX());
+  //   // // Serial.print("\tRoll: ");
+  //   // // Serial.println(mpu.getAngleY());
       
   //   lastCheck = millis();
   // }
