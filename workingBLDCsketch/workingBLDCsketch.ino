@@ -17,15 +17,48 @@ MagneticSensorI2C sensorRight = MagneticSensorI2C(AS5600_I2C);
 
 Commander command = Commander(Serial);
 MPU6050 mpu(Wire);
+struct state{
+  float x;
+  float x_dot;
+  float x_ddot;
+  float theta;
+  float theta_dot;
+  float theta_ddot;
+}
+struct pidMemory{
+  float prev_x_dot_error;
+  float prev_x_dot;
+  float prev_x_ddot;
+  float x_dot_integral;
+  float last_theta_error;
+  float prev_theta_dot;
+  float theta_integral;
+  float last_timestamp;
+}
 
-float state[] = {0.0, 0.0, 0.0, 0.0, 0.0};
+struct lpfMemory{
+  float last_theta;
+}
+
+struct posDiffMemory{
+
+}
+// float state[] = {0.0, 0.0, 0.0, 0.0, 0.0};
 float pid_state[] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
 float Kpp = 7.5;
 float Kip = 0.0;
 float Kdp = 1.1;
 float Kpa = 0.3;
 float Kia = 0.00;
 float Kda = 0.11;
+// Last working gains
+// float Kpp = 7.5;
+// float Kip = 0.0;
+// float Kdp = 1.1;
+// float Kpa = 0.3;
+// float Kia = 0.00;
+// float Kda = 0.11;
 
 //motor commander 
 void doTargetR(char* cmd) { command.scalar(&motorRight.target, cmd); }
@@ -49,6 +82,9 @@ void onKia(char* cmd) { command.scalar(&Kia, cmd); }
 void onKda(char* cmd) { command.scalar(&Kda, cmd); }
 
 const float Kt = (60/(2*PI))/100.0;
+const float wheelRadius = 0.0665 / 2.0;
+const float MAX_LEAN_ANGLE = 0.15; // rad
+const float MAX_CURRENT = 0.6; // Amps
 float offsetL;
 float offsetR;
 
@@ -61,12 +97,16 @@ static float lastAngleR = 0.0;
 
 float target_lean_angle_global = 0.0;
 
+float lpf(float alpha, float val, float last_val){
+  return (alpha * val + (1.0 - alpha) * last_val);
+}
+
 float controller(MagneticSensorI2C &sensorL, MagneticSensorI2C &sensorR, MPU6050 &mpu, float target_x) {
   float theta = state[0];
   float theta_dot = state[1];
   float x = state[2];
   float x_dot = state[3];
-
+  float x_ddot = state[4];
   float prev_pos_error = pid_state[0];
   float pos_integral = pid_state[1];
   float prev_ang_error = pid_state[2];
@@ -83,39 +123,35 @@ float controller(MagneticSensorI2C &sensorL, MagneticSensorI2C &sensorR, MPU6050
     pid_state[4] = micros();
     return 0.0;
   }
-  float error_pos = target_x - x_dot;
+  float error_vel = target_x - x_dot;
   // P, position term
-  float Pp = Kpp * error_pos;
+  float Pp = Kpp * error_vel;
   // Integral term, position
-  pid_state[1] = pos_integral + (error_pos * dt);
-  float Ip = Kip * pid_state[1];
+  pidMemory.x_dot_integral = pidMemory.x_dot_integral + (error_vel * dt);
+  // pid_state[1] = pos_integral + (error_pos * dt);
+  float Ip = Kip * pidMemory.x_dot_integral;
 
-  // LPF for position
-  // float raw_dp = (error_pos - prev_pos_error) / dt;
-  // float alpha = 0.25;
-  // pid_state[5] = alpha * raw_dp + (1.0 - alpha) * pid_state[5];
-  // float Dp = Kdp * (pid_state[5]);
-  // pid_state[0] = error_pos;
-  float Dp = Kdp * (-1.0* state[4]);
+
+  float Dp = -Kdp * x_ddot;
   float target_lean_angle = Pp + Ip + Dp;
   
   // Target Angle clamping
-  target_lean_angle = max((float)-0.15, min((float)0.15, target_lean_angle));
+  target_lean_angle = max((float)-MAX_LEAN_ANGLE, min((float)MAX_LEAN_ANGLE, target_lean_angle));
   target_lean_angle_global = target_lean_angle;  
 
   float error_angle = target_lean_angle - theta;
-  pid_state[3] = ang_integral + error_angle * dt;
+  pidMemory.theta_integral = pidMemory.theta_integral + error_angle * dt;
   float Pa = Kpa * error_angle;
-  float Ia = Kia * pid_state[3];
+  float Ia = Kia * pidMemory.theta_integral;
   // float Da = -Kda * mpu.getGyroY();
   float raw_da = mpu.getGyroY() * (PI / 180.0);
   float alpha = 0.5;
-  pid_state[6] = alpha * raw_da + (1.0 - alpha) * pid_state[6];
-  float Da = -Kda * pid_state[6];
-  pid_state[2] = error_angle;
+  pidMemory.prev_theta_ddot = alpha * raw_da + (1.0 - alpha) * pidMemory.prev_theta_ddot;
+  float Da = -Kda * pidMemory.prev_theta_ddot;
+  pidMemory.last_theta_error = error_angle;
   float torque = Pa + Ia + Da;
   torque = max((float)-0.06, min((float)0.06, torque));
-  pid_state[4] = micros();
+  pidMemory.last_timestamp = micros();
   return torque;
 }
 
@@ -319,7 +355,7 @@ void loop() {
   float angleL = -(sensorLeft.getAngle() - offsetL);
   float angleR = (sensorRight.getAngle() - offsetR);
   float x_c = ((angleL + angleR) / 2.0) * (0.0667 / 2.0);
-  state[2] = x_c;
+  state.x = x_c;
 
   if ((millis() - lastVelCheck) > 20.0) {
     float velL = (angleL - lastAngleL) / (20.0 / 1000.0) * 0.0335;
@@ -331,20 +367,19 @@ void loop() {
     x_ddot = (alphaAcc * x_ddot) + (1.0 - alphaAcc) * (x_ddot_last);
     vel_last = x_dot;
     x_ddot_last = x_ddot;
-    state[3] = x_dot;
-    state[4] = x_ddot;
+    state.x_dot = x_dot;
+    state.x_ddot = x_ddot;
     lastVelCheck = millis();
   }
   lastAngleL = angleL;
   lastAngleR = angleR;
 
   
-  state[0] = mpu.getAngleY() * (PI / 180.0); 
+  state.theta = mpu.getAngleY() * (PI / 180.0); 
+  state.theta = lpf(0.2, state.theta, lpfMemory.last_theta);
+  lpfMemory.last_theta = state.theta;
 
-  float alpha = 0.2;
-  state[0] = alpha * state[0] + (1.0 - alpha) * lastTheta;
-  lastTheta = state[0];
-  state[1] = mpu.getGyroY() * (PI / 180.0);
+  state.theta_dot= mpu.getGyroY() * (PI / 180.0);
   float torque = controller(sensorLeft, sensorRight, mpu, 0.0);
   static unsigned long lastPlot = 0;
   if (millis() - lastPlot > 20) {
