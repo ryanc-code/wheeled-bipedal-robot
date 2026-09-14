@@ -18,33 +18,37 @@ MagneticSensorI2C sensorRight = MagneticSensorI2C(AS5600_I2C);
 Commander command = Commander(Serial);
 MPU6050 mpu(Wire);
 struct state{
-  float x;
-  float x_dot;
-  float x_ddot;
-  float theta;
-  float theta_dot;
-  float theta_ddot;
-}
+  float x = 0.0;
+  float x_dot = 0.0;
+  float x_ddot = 0.0;
+  float theta = 0.0;
+  float theta_dot = 0.0;
+  float theta_ddot = 0.0;
+};
 struct pidMemory{
-  float prev_x_dot_error;
-  float prev_x_dot;
-  float prev_x_ddot;
-  float x_dot_integral;
-  float last_theta_error;
-  float prev_theta_dot;
-  float theta_integral;
-  float last_timestamp;
-}
+  float prev_x_dot_error = 0.0;
+  float prev_x_dot = 0.0;
+  float prev_x_ddot = 0.0;
+  float x_dot_integral = 0.0;
+  float last_theta_error = 0.0;
+  float prev_theta_dot = 0.0;
+  float theta_integral = 0.0;
+  float last_timestamp = 0.0;
+};
 
-struct lpfMemory{
-  float last_theta;
-}
+struct stateMemory{
+  float last_theta = 0.0;
+  float last_theta_dot = 0.0;
+  float last_x_dot = 0.0;
+  float last_x_ddot = 0.0;
+  float lastVelCheck = 0.0;
+  float last_angleL = 0.0;
+  float last_angleR = 0.0;
+};
 
-struct posDiffMemory{
-
-}
-// float state[] = {0.0, 0.0, 0.0, 0.0, 0.0};
-float pid_state[] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+state robotState;
+pidMemory pidMem;
+stateMemory stateMem;
 
 float Kpp = 7.5;
 float Kip = 0.0;
@@ -84,16 +88,13 @@ void onKda(char* cmd) { command.scalar(&Kda, cmd); }
 const float Kt = (60/(2*PI))/100.0;
 const float wheelRadius = 0.0665 / 2.0;
 const float MAX_LEAN_ANGLE = 0.15; // rad
-const float MAX_CURRENT = 0.6; // Amps
+const float MAX_CURRENT = 0.5; // Amps
+const float alpha_x_dot = 0.35;
+const float alpha_x_ddot = 0.95;
+const float alpha_theta = 0.5;
+const float alpha_theta_dot = 0.4;
 float offsetL;
 float offsetR;
-
-float lastTheta = 0.0;
-static float vel_last = 0.0;
-static float x_ddot_last = 0.0;
-static unsigned long lastVelCheck = 0;
-static float lastAngleL = 0.0;
-static float lastAngleR = 0.0;
 
 float target_lean_angle_global = 0.0;
 
@@ -102,56 +103,47 @@ float lpf(float alpha, float val, float last_val){
 }
 
 float controller(MagneticSensorI2C &sensorL, MagneticSensorI2C &sensorR, MPU6050 &mpu, float target_x) {
-  float theta = state[0];
-  float theta_dot = state[1];
-  float x = state[2];
-  float x_dot = state[3];
-  float x_ddot = state[4];
-  float prev_pos_error = pid_state[0];
-  float pos_integral = pid_state[1];
-  float prev_ang_error = pid_state[2];
-  float ang_integral = pid_state[3];
-  float last_timestamp = pid_state[4];
 
   // float Kpp = -.14;
   // float Kip = 0.0;
   // float Kdp = -0.055;
 
   
-  float dt = (micros() - last_timestamp) / 1e6;
-  if (last_timestamp == 0) {
-    pid_state[4] = micros();
+  float dt = (micros() - pidMem.last_timestamp) / 1e6;
+  if (pidMem.last_timestamp == 0) {
+    pidMem.last_timestamp = micros();
     return 0.0;
   }
-  float error_vel = target_x - x_dot;
-  // P, position term
+  float error_vel = target_x - robotState.x_dot;
+  // P, velocity term
   float Pp = Kpp * error_vel;
-  // Integral term, position
-  pidMemory.x_dot_integral = pidMemory.x_dot_integral + (error_vel * dt);
-  // pid_state[1] = pos_integral + (error_pos * dt);
-  float Ip = Kip * pidMemory.x_dot_integral;
+  // Integral term, (integral of velocity is delta position)
+  pidMem.x_dot_integral = pidMem.x_dot_integral + (error_vel * dt);
 
-
-  float Dp = -Kdp * x_ddot;
+  float Ip = Kip * pidMem.x_dot_integral;
+  // D, based on windowed differentiation of x_dot(acceleration)
+  float Dp = -Kdp * robotState.x_ddot;
+  // LPF filtering occurs in the window block
   float target_lean_angle = Pp + Ip + Dp;
   
   // Target Angle clamping
   target_lean_angle = max((float)-MAX_LEAN_ANGLE, min((float)MAX_LEAN_ANGLE, target_lean_angle));
   target_lean_angle_global = target_lean_angle;  
-
-  float error_angle = target_lean_angle - theta;
-  pidMemory.theta_integral = pidMemory.theta_integral + error_angle * dt;
+  
+  // Inner loop for angle 
+  float error_angle = target_lean_angle - robotState.theta;
+  // P, angle term, based on fused sensor data
   float Pa = Kpa * error_angle;
-  float Ia = Kia * pidMemory.theta_integral;
-  // float Da = -Kda * mpu.getGyroY();
-  float raw_da = mpu.getGyroY() * (PI / 180.0);
-  float alpha = 0.5;
-  pidMemory.prev_theta_ddot = alpha * raw_da + (1.0 - alpha) * pidMemory.prev_theta_ddot;
-  float Da = -Kda * pidMemory.prev_theta_ddot;
-  pidMemory.last_theta_error = error_angle;
+  // Integral(I) term
+  pidMem.theta_integral = pidMem.theta_integral + error_angle * dt;
+  float Ia = Kia * pidMem.theta_integral;
+  // D, based on gyro data
+  float Da = -Kda * robotState.theta_dot;
+  pidMem.last_theta_error = error_angle;
   float torque = Pa + Ia + Da;
+  // torque clamping for safety and real motor limits
   torque = max((float)-0.06, min((float)0.06, torque));
-  pidMemory.last_timestamp = micros();
+  pidMem.last_timestamp = micros();
   return torque;
 }
 
@@ -179,6 +171,28 @@ float calculateIw(BLDCMotor &motor, MagneticSensorI2C &sensor) {
   Serial.print("I_w: ");
   Serial.println(I_w, 6);
   return I_w;
+}
+
+void updateState(float angleL_, float angleR_, MPU6050 &mpu_, float interval_ms){
+  robotState.x = ((angleL_ + angleR_) / 2.0) * wheelRadius;
+  if ((millis() - stateMem.lastVelCheck) > interval_ms) {
+    float velL = (angleL_ - stateMem.last_angleL) / (interval_ms / 1000.0) * wheelRadius;
+    float velR = (angleR_ - stateMem.last_angleR) / (interval_ms / 1000.0) * wheelRadius;
+    robotState.x_dot = lpf(alpha_x_dot, (velL + velR)/2.0, stateMem.last_x_dot);
+    robotState.x_ddot = lpf(alpha_x_ddot, (robotState.x_dot - stateMem.last_x_dot) / (interval_ms / 1000.0), stateMem.last_x_ddot);
+    stateMem.last_x_dot = robotState.x_dot;
+    stateMem.last_x_ddot = robotState.x_ddot;
+    stateMem.lastVelCheck = millis();
+    stateMem.last_angleL = angleL_;
+    stateMem.last_angleR = angleR_;
+  }
+  robotState.theta = mpu.getAngleY() * (PI / 180.0);
+  robotState.theta = lpf(alpha_theta, robotState.theta, stateMem.last_theta);
+  stateMem.last_theta = robotState.theta;
+
+  robotState.theta_dot = mpu.getGyroY() * (PI / 180.0);
+  robotState.theta_dot = lpf(alpha_theta_dot, robotState.theta_dot, stateMem.last_theta_dot);
+  stateMem.last_theta_dot = robotState.theta_dot;
 }
 
 void setup() {
@@ -314,8 +328,8 @@ void setup() {
   sensorRight.update();
   offsetL = sensorLeft.getAngle();
   offsetR = sensorRight.getAngle();
-  lastAngleL = offsetL;
-  lastAngleR = offsetR;
+  stateMem.last_angleL = offsetL;
+  stateMem.last_angleR = offsetR;
   
   _delay(1000);
 
@@ -342,6 +356,8 @@ void loop() {
     }
     return;  // skip everything else - no FOC loop, no controller, no motor commands
   }
+
+  // FOC and sensor update at the start of each loop
   motorLeft.loopFOC();
   motorLeft.move();
   motorRight.loopFOC();
@@ -351,88 +367,26 @@ void loop() {
   sensorRight.update();
   sensorLeft.update();
   
-  
+  // Correct for rotation direction, calculate angle based on offset
   float angleL = -(sensorLeft.getAngle() - offsetL);
   float angleR = (sensorRight.getAngle() - offsetR);
-  float x_c = ((angleL + angleR) / 2.0) * (0.0667 / 2.0);
-  state.x = x_c;
 
-  if ((millis() - lastVelCheck) > 20.0) {
-    float velL = (angleL - lastAngleL) / (20.0 / 1000.0) * 0.0335;
-    float velR = (angleR - lastAngleR) / (20.0 / 1000.0) * 0.0335;
-    const float alphaVel = 0.2;
-    float x_dot = (alphaVel * ((velL + velR)/2.0) + ((1.0 - alphaVel) * vel_last));
-    float x_ddot = (x_dot - vel_last) / (20.0 / 1000.0);
-    const float alphaAcc = 0.5;
-    x_ddot = (alphaAcc * x_ddot) + (1.0 - alphaAcc) * (x_ddot_last);
-    vel_last = x_dot;
-    x_ddot_last = x_ddot;
-    state.x_dot = x_dot;
-    state.x_ddot = x_ddot;
-    lastVelCheck = millis();
-  }
-  lastAngleL = angleL;
-  lastAngleR = angleR;
-
-  
-  state.theta = mpu.getAngleY() * (PI / 180.0); 
-  state.theta = lpf(0.2, state.theta, lpfMemory.last_theta);
-  lpfMemory.last_theta = state.theta;
-
-  state.theta_dot= mpu.getGyroY() * (PI / 180.0);
+  updateState(angleL, angleR, mpu, 20.0);
   float torque = controller(sensorLeft, sensorRight, mpu, 0.0);
   static unsigned long lastPlot = 0;
   if (millis() - lastPlot > 20) {
     lastPlot = millis();
-    Serial.print("theta:"); Serial.print(state[0], 4);
-    Serial.print("\tx_c:"); Serial.print(state[2], 4);
-    Serial.print("\tx_dot:"); Serial.print(state[3], 4);
-    Serial.print("\terror_angle:"); Serial.print((target_lean_angle_global - state[0]), 4);
+    Serial.print("theta:"); Serial.print(robotState.theta, 4);
+    Serial.print("\tx_c:"); Serial.print(robotState.x, 4);
+    Serial.print("\tx_dot:"); Serial.print(robotState.x_dot, 4);
+    Serial.print("\terror_angle:"); Serial.print((target_lean_angle_global - robotState.theta), 4);
 
     Serial.print("\ttarget_lean:"); Serial.print(target_lean_angle_global, 4);
     Serial.print("\ttorque:"); Serial.print(torque, 4);
     Serial.print("\tleftPos:"); Serial.print(angleL, 4);
     Serial.print("\trightPos:"); Serial.println(angleR, 4);  // note: println only on the LAST field
   }
-  float currentCommand = max((float)-0.5, min((float)0.5, torque / Kt));
+  float currentCommand = max((float)-MAX_CURRENT, min((float)MAX_CURRENT, torque / Kt));
   motorLeft.target = currentCommand;
-  // motorLeft.target = 0.5;
   motorRight.target = currentCommand;
-  // float controller(MagneticSensorI2C &sensorL, MagneticSensorI2C &sensorR, MPU6050 &mpu, float target_x) {
-  // state[0] = 
-  // static unsigned long lastCheck = 0;
-  // if ((millis() - lastCheck) > 7000) {
-  //   Serial.print("sensorRight Angle: "); 
-  //   Serial.print(sensorRight.getAngle());
-  //   Serial.print("/t sensorLeft Angle: ");
-  //   Serial.print(sensorLeft.getAngle());
-  //   // Serial.print("sensorRight Vel: "); 
-  //   // Serial.print(sensorRight.getVelocity());
-  //   // Serial.print("/t sensorLeft Vel: ");
-  //   // Serial.print(sensorLeft.getVelocity());
-  //   // Serial.print("angleR: "); 
-  //   // Serial.print(angleR);
-  //   // Serial.print("/t angleL: "); 
-  //   // Serial.println(angleL);
-
-  //   // //  Serial.print("/tPitch: ");
-  //   // // Serial.print(mpu.getAngleX());
-  //   // // Serial.print("\tRoll: ");
-  //   // // Serial.println(mpu.getAngleY());
-      
-  //   lastCheck = millis();
-  // }
-
-  // }
-  // sensorRight.update();
-  // // Serial.print(sensor1.getAngle());
-  // // Serial.print("\t");
-  // Serial.println(sensorRight.getAngle());
-  // static unsigned long lastCheck = 0;
-  // if (millis() - lastCheck > 200) {
-  //   lastCheck = millis();
-  //   if (digitalRead(FAULT_PIN) == LOW) {
-  //     Serial.println("!! DRV8313 FAULT !!");
-  //   }
-  // }
 }
