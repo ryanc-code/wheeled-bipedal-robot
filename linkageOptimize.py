@@ -72,9 +72,9 @@ def plot_linkage(linkage, theta_vals_deg, target_x):
     valid_thetas = []
     for theta_deg in theta_vals_deg:
         result = linkage.fwd_kin(np.radians(theta_deg))
-        if result is None:
-            continue
         W, C1, R1 = result
+        if W is None:
+            continue
         path.append(W)
         valid_thetas.append(theta_deg)
  
@@ -83,8 +83,22 @@ def plot_linkage(linkage, theta_vals_deg, target_x):
         return
  
     path = np.array(path)
+ 
+    x_deviations = path[:, 0] - target_x
+    sum_sq_error = np.sum(x_deviations ** 2)
+    rms_error = np.sqrt(np.mean(x_deviations ** 2))
+ 
     ax.plot(path[:, 0], path[:, 1], 'g.-', label='Wheel path (W)', zorder=3)
     ax.axvline(target_x, color='b', linestyle='--', label='Target straight line', zorder=1)
+ 
+    ax.text(
+        0.02, 0.02,
+        f"sum of squares (x-error): {sum_sq_error:.5f}\nRMS x-error: {rms_error:.5f}",
+        transform=ax.transAxes,
+        fontsize=9,
+        verticalalignment='bottom',
+        bbox=dict(facecolor='white', alpha=0.8, edgecolor='gray')
+    )
  
     # draw the linkage itself at a few sample configurations for context
     sample_indices = [0, len(valid_thetas) // 2, -1]
@@ -111,16 +125,19 @@ def plot_linkage(linkage, theta_vals_deg, target_x):
     return fig
  
  
+ 
 
 
-x_off = 6.2
-y_off = 6.1
-L1 = 17.5
-L2 = 17.8
-L3 = 4.6
-L4 = 22.5 - L3
+x_off = 4.34
+y_off = 4.27
+L1 = 12.25
+L2 = 12.46
+L3 = 3.22
+L4 = 12.53
 O1 = np.array([0, 0])
 O2 = np.array([x_off, y_off])
+STRAIGHTNESS_WEIGHT = 1.75
+Y_TRAVEL_WEIGHT = 75
 TARGET_X = 0
 linkage = FourBar(O1, O2, L1, L2, L3, L4)
 print(linkage.fwd_kin(-np.pi/5))
@@ -132,6 +149,7 @@ def residual(params):
     linkage = FourBar(_O1, _O2, _L1, _L2, _L3, _L4)
    
     residuals = []
+    W_points = []
     for theta in theta_vals:
         W, C1, R1 = linkage.fwd_kin(np.radians(theta))
         if W is None:
@@ -139,8 +157,21 @@ def residual(params):
             continue
         error = TARGET_X - W[0]
         if (-45 < theta < -25):
-            error *= 1.5
+            error *= STRAIGHTNESS_WEIGHT
         residuals.append(error)
+        W_points.append(W)
+    y_max = -100
+    y_min = 0
+    for _W in W_points:
+        if (y_max < _W[1]):
+            y_max = _W[1]
+        if (y_min > _W[1]):
+            y_min = _W[1]
+
+    y_travel = y_max - y_min
+    
+    y_error = max(0,(15 - y_travel)) * Y_TRAVEL_WEIGHT
+    residuals.append(y_error)
     return residuals
 
 result = least_squares(residual, x0=[x_off, y_off, L1, L2, L3, L4], 
@@ -150,10 +181,13 @@ print(result)
 
 if __name__ == "__main__":
     # quick sanity check with your validated parameters
+    theta_vals_deg = np.linspace(-55, -20, 100)
+    O1 = np.array([0, 0])
+    O2 = np.array([x_off, y_off])
+    linkage = FourBar(O1, O2, L1=L1, L2=L2, L3=L3, L4=L4)
+    plot_linkage(linkage, theta_vals_deg, target_x=0.0)
+ 
     _x_off, _y_off, _L1, _L2, _L3, _L4 = result.x
     O2 = np.array([_x_off, _y_off])
-    O1 = np.array([0, 0])
     linkage = FourBar(O1, O2, L1=_L1, L2=_L2, L3=_L3, L4=_L4)
- 
-    theta_vals_deg = np.linspace(-55, -20, 100)
     plot_linkage(linkage, theta_vals_deg, target_x=0.0)
