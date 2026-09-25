@@ -27,14 +27,15 @@ class FourBar:
         L1 is the crank length (O1 to C1)
         L2 is the rocker length (O2 to R1)
         L3 is the coupler length (R1 to C1)
-        L4 is the extended length of L3 (R1 to the wheel point)
+        L4 is the extended length of L3 (C1 to the wheel point)
         branch: whether or not it uses the top or bottom of the wheel intersection points
         """ 
         self.O1 = O1
         self.O2 = O2
         self.L1, self.L2, self.L3, self.L4 = L1, L2, L3, L4
         self.branch = branch
-    
+
+
     def _findC1(self, theta):
         return self.O1 + np.array([(np.cos(theta) * self.L1), (np.sin(theta) * self.L1)])
 
@@ -60,6 +61,24 @@ class FourBar:
         W  = C1 + u_hat * self.L4
         return W, C1, R1
 
+    def jacobian(self, theta): #a tuple containing the dx/dtheta and dy/dtheta as a vector, based on a given theta
+        alpha = 1e-5
+        _W1, _C1, _R1 = self.fwd_kin(theta + alpha)
+        _W2, _C2, _R2 = self.fwd_kin(theta - alpha)
+        if (_W1 is None) or (_W2 is None):
+            return None
+        dx = (_W1[0] - _W2[0]) / (2 * alpha)
+        dy = (_W1[1] - _W2[1]) / (2 * alpha)
+        return np.array([dx, dy])
+
+    def calculateTorque(self, theta, F):
+        J_m = self.jacobian(theta)
+        if J_m is None:
+            return None
+        J_cm = J_m / 100.0
+        torque = np.dot(F, J_cm)
+        return torque
+        
 def plot_linkage(linkage, theta_vals_deg, target_x):
     """
     linkage: a FourBar instance (already built with the parameters you want to visualize)
@@ -125,10 +144,55 @@ def plot_linkage(linkage, theta_vals_deg, target_x):
     return fig
  
  
+def plot_torque_curve(linkage, theta_vals_deg, F):
+    """
+    linkage: a FourBar instance
+    theta_vals_deg: array of crank angles IN DEGREES to sweep
+    F: (Fx, Fy) ground reaction force vector, e.g. (0, robot_mass * g)
+    """
+    valid_thetas = []
+    torques = []
+ 
+    for theta_deg in theta_vals_deg:
+        theta_rad = np.radians(theta_deg)
+        tau = linkage.calculateTorque(theta_rad, F)
+        if tau is None:
+            continue
+        valid_thetas.append(theta_deg)
+        torques.append(tau)
+ 
+    if len(torques) == 0:
+        print("No reachable configurations across this theta range.")
+        return
+ 
+    torques = np.array(torques)
+    valid_thetas = np.array(valid_thetas)
+ 
+    peak_idx = np.argmax(np.abs(torques))
+    peak_tau = torques[peak_idx]
+    peak_theta = valid_thetas[peak_idx]
+ 
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.plot(valid_thetas, torques, 'b.-', label='Required torque')
+    ax.axhline(0, color='gray', linewidth=0.5)
+    ax.scatter([peak_theta], [peak_tau], color='red', zorder=5,
+               label=f'Peak: {peak_tau:.3f} N*m at theta={peak_theta:.1f} deg')
+ 
+    ax.set_xlabel('theta (degrees)')
+    ax.set_ylabel('Required torque (N*m)')
+    ax.set_title(f'Torque required vs crank angle  |  F = {F}')
+    ax.legend(fontsize=9)
+    ax.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.show()
+ 
+    print(f"Peak |torque| = {abs(peak_tau):.4f} N*m at theta = {peak_theta:.1f} deg")
+    return valid_thetas, torques
  
 
-
-x_off = 4.34
+# These are the initial, starting search parameters, found in CAD
+# They are in CM
+x_off = 4.34 
 y_off = 4.27
 L1 = 12.25
 L2 = 12.46
@@ -136,12 +200,16 @@ L3 = 3.22
 L4 = 12.53
 O1 = np.array([0, 0])
 O2 = np.array([x_off, y_off])
-STRAIGHTNESS_WEIGHT = 1.75
-Y_TRAVEL_WEIGHT = 75
-TARGET_X = 0
+STRAIGHTNESS_WEIGHT = 3
+Y_TRAVEL_WEIGHT = 15
+Y_TRAVEL = 12.5 # cm
+ANGLE_RANGE = [-25, -55] # degree
+TARGET_X = 0 # cm
+ROBOT_MASS = 1.5#kg
+G = 9.80665#N/kg
 linkage = FourBar(O1, O2, L1, L2, L3, L4)
 print(linkage.fwd_kin(-np.pi/5))
-theta_vals = np.linspace(-55, -20, 100)
+theta_vals = np.linspace(ANGLE_RANGE[1], ANGLE_RANGE[0], 100)
 def residual(params):
     _x_off, _y_off, _L1, _L2, _L3, _L4 = params
     _O1 = np.array([0, 0])
@@ -155,22 +223,18 @@ def residual(params):
         if W is None:
             residuals.append(1e3)
             continue
-        error = TARGET_X - W[0]
-        if (-45 < theta < -25):
-            error *= STRAIGHTNESS_WEIGHT
-        residuals.append(error)
         W_points.append(W)
-    y_max = -100
-    y_min = 0
-    for _W in W_points:
-        if (y_max < _W[1]):
-            y_max = _W[1]
-        if (y_min > _W[1]):
-            y_min = _W[1]
-
-    y_travel = y_max - y_min
+        error = TARGET_X - W[0]
+        if (ANGLE_RANGE[1] + 10 < theta < ANGLE_RANGE[0] -5):
+            error *= np.sqrt(STRAIGHTNESS_WEIGHT)
+        residuals.append(error)
+    if W_points:
+        ys = np.array(W_points)[:, 1]
+        y_travel = np.max(ys) - np.min(ys)
+    else:
+        y_travel = 0.0
     
-    y_error = max(0,(15 - y_travel)) * Y_TRAVEL_WEIGHT
+    y_error = max(0,(Y_TRAVEL - y_travel)) * Y_TRAVEL_WEIGHT
     residuals.append(y_error)
     return residuals
 
@@ -179,15 +243,24 @@ result = least_squares(residual, x0=[x_off, y_off, L1, L2, L3, L4],
 
 print(result)
 
+
+
+
 if __name__ == "__main__":
     # quick sanity check with your validated parameters
-    theta_vals_deg = np.linspace(-55, -20, 100)
+    theta_vals_deg = np.linspace(ANGLE_RANGE[1], ANGLE_RANGE[0], 100)
     O1 = np.array([0, 0])
     O2 = np.array([x_off, y_off])
-    linkage = FourBar(O1, O2, L1=L1, L2=L2, L3=L3, L4=L4)
-    plot_linkage(linkage, theta_vals_deg, target_x=0.0)
+    linkage_test = FourBar(O1, O2, L1=L1, L2=L2, L3=L3, L4=L4)
+    plot_linkage(linkage_test, theta_vals_deg, target_x=0.0)
  
     _x_off, _y_off, _L1, _L2, _L3, _L4 = result.x
     O2 = np.array([_x_off, _y_off])
     linkage = FourBar(O1, O2, L1=_L1, L2=_L2, L3=_L3, L4=_L4)
     plot_linkage(linkage, theta_vals_deg, target_x=0.0)
+    F = np.array([0, ROBOT_MASS * G])
+    for td in np.linspace(-55, -20, 100):
+        J = linkage.jacobian(np.radians(td))
+        if J is not None:
+            print(td, np.linalg.norm(J))
+    plot_torque_curve(linkage, theta_vals_deg, F)
