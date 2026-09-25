@@ -226,7 +226,7 @@ void updateState(float angleL_, float angleR_, MPU6050 &mpu_, float interval_ms)
 
   robotState.yaw_dot = mpu.getGyroZ() * (PI / 180.0);
   robotState.yaw_dot = lpf(alpha_yaw_dot, robotState.yaw_dot, stateMem.last_yaw_dot);
-      robotState.yaw_ddot = mpu.getAccZ() * (PI / 180.0);
+  robotState.yaw_ddot = mpu.getAccZ() * (PI / 180.0);
   robotState.yaw_dot = lpf(alpha_yaw_dot, robotState.yaw_dot, stateMem.last_yaw_dot);
   stateMem.last_yaw_dot = robotState.yaw_dot;
   stateMem.last_yaw_ddot = robotState.yaw_ddot;
