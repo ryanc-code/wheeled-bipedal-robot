@@ -200,11 +200,13 @@ L3 = 3.22
 L4 = 12.53
 O1 = np.array([0, 0])
 O2 = np.array([x_off, y_off])
-STRAIGHTNESS_WEIGHT = 3
-Y_TRAVEL_WEIGHT = 15
-Y_TRAVEL = 12.5 # cm
-ANGLE_RANGE = [-25, -55] # degree
-TARGET_X = 0 # cm
+STRAIGHTNESS_WEIGHT = 17
+Y_TRAVEL_WEIGHT = 12
+T_MAX_WEIGHT = 12
+T_MEAN_WEIGHT = 0
+Y_TRAVEL = 10 # cm
+ANGLE_RANGE = [-22.5, -50] # degree
+TARGET_X = 2# cm
 ROBOT_MASS = 1.5#kg
 G = 9.80665#N/kg
 linkage = FourBar(O1, O2, L1, L2, L3, L4)
@@ -215,27 +217,35 @@ def residual(params):
     _O1 = np.array([0, 0])
     _O2 = np.array([_x_off, _y_off])
     linkage = FourBar(_O1, _O2, _L1, _L2, _L3, _L4)
-   
+    
     residuals = []
     W_points = []
+    F = np.array([0, G * ROBOT_MASS])
+    torques = []
     for theta in theta_vals:
         W, C1, R1 = linkage.fwd_kin(np.radians(theta))
         if W is None:
             residuals.append(1e3)
             continue
+        t = linkage.calculateTorque(theta, F)
+        if t is not None:
+            torques.append(t)
         W_points.append(W)
         error = TARGET_X - W[0]
-        if (ANGLE_RANGE[1] + 10 < theta < ANGLE_RANGE[0] -5):
-            error *= np.sqrt(STRAIGHTNESS_WEIGHT)
+        if (ANGLE_RANGE[1] - 5 < theta < ANGLE_RANGE[0] + 5):
+            error *= STRAIGHTNESS_WEIGHT
         residuals.append(error)
     if W_points:
         ys = np.array(W_points)[:, 1]
         y_travel = np.max(ys) - np.min(ys)
     else:
         y_travel = 0.0
-    
+   
+    torques = np.array(torques)
     y_error = max(0,(Y_TRAVEL - y_travel)) * Y_TRAVEL_WEIGHT
     residuals.append(y_error)
+    residuals.append(np.max(torques) * T_MAX_WEIGHT)
+    residuals.append(np.mean(torques) * T_MEAN_WEIGHT)
     return residuals
 
 result = least_squares(residual, x0=[x_off, y_off, L1, L2, L3, L4], 
@@ -257,10 +267,11 @@ if __name__ == "__main__":
     _x_off, _y_off, _L1, _L2, _L3, _L4 = result.x
     O2 = np.array([_x_off, _y_off])
     linkage = FourBar(O1, O2, L1=_L1, L2=_L2, L3=_L3, L4=_L4)
-    plot_linkage(linkage, theta_vals_deg, target_x=0.0)
+    plot_linkage(linkage, theta_vals_deg, target_x=TARGET_X)
     F = np.array([0, ROBOT_MASS * G])
-    for td in np.linspace(-55, -20, 100):
+    for td in np.linspace(ANGLE_RANGE[1], ANGLE_RANGE[0], 100):
         J = linkage.jacobian(np.radians(td))
         if J is not None:
-            print(td, np.linalg.norm(J))
+            continue
+            # print(td, np.linalg.norm(J))
     plot_torque_curve(linkage, theta_vals_deg, F)
