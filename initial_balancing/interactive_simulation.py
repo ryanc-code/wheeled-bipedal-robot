@@ -14,7 +14,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.widgets import TextBox, Button, RadioButtons
 
-from simulation import CartPoleSim, SimParams, CartPoleState, open_loop_controller
+from initial_balancing.simulation import CartPoleSim, SimParams, CartPoleState, open_loop_controller
 
 # --- simulation setup (reused across runs; reset() + fresh values each click) ---
 params = SimParams(m=0.5, l=0.15, I_com=0.017, m_w=0.3, r=0.035)

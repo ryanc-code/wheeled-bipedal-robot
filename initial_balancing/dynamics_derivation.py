@@ -22,7 +22,6 @@ cos_t = sp.cos(theta)
 x_g_ddot = x_c_ddot + l * theta_dot**2 * sin_t - l * theta_ddot * cos_t
 y_g_ddot = -l * theta_dot**2 * cos_t - l * theta_ddot * sin_t
 
-# --- the four equations you derived, entered exactly as-is ---
 
 # 1. chassis COM, x
 eq_H = sp.Eq(H, m * x_g_ddot)

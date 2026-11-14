@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 import numpy as np
-from derivation import theta_ddot_func, x_c_ddot_func
+from initial_balancing.dynamics_derivation import theta_ddot_func, x_c_ddot_func
 
 
 G = 9.80655
