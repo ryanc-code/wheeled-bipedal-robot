@@ -1,0 +1,138 @@
+Experiment 003 TorqueControl Over CAN
+
+1. Objectives
+
+Decode heartbeat feedback and identify actuator faults.
+Validate the driver-side watchdog and automatic shutdown.
+Establish bidirectional CAN communication.
+Figure out how the watchdog works
+Validate CAN torque command scaling against previous USB-controlled experiments.
+
+2. Heartbeat Decoding
+CAN ID: 0x021
+Feedback interval: 100 ms
+
+| Byte | Parameter | Type |
+|---|---|---|
+| 0–3 | Axis error | uint32_t |
+| 4 | Axis state | uint8_t |
+| 5 | Status/error flags | uint8_t |
+| 6 | Reserved | — |
+| 7 | Life counter | uint8_t |
+
+Observations:
+- State 1 represents idle.
+- State 8 represents closed loop.
+- Lower four flag bits indicate subsystem errors.
+- Bit 7 indicates trajectory completion.
+- Life counter increments with each heartbeat and wraps at 255.
+- Sequence discontinuities can be detected using the life counter.
+
+3. Driver Watchdog
+
+Relevant driver properties:
+
+```python
+axis.config.enable_watchdog
+axis.config.watchdog_timeout
+axis.watchdog_feed()
+```
+
+Enabled watchdog while operating in closed loop at zero torque.
+
+Stopping watchdog feeds caused:
+- State transition from 8 to 1.
+- Axis error 0x00000800.
+- AxisError.WATCHDOG_TIMER_EXPIRED.
+
+Heartbeat transmission continued after watchdog expiration.
+
+4. CAN ID construction:
+
+```cpp
+CAN_ID = (NODE_ID << 5) | CMD_ID;
+```
+
+Node ID: 1
+Baud rate: 500 kbps
+Payload encoding: Little endian
+
+| Command | CMD ID | CAN ID | Payload |
+|---|---|---|---|
+| Set Axis State | 0x07 | 0x027 | uint32_t |
+| Set Input Torque | 0x0E | 0x02E | float32 |
+
+Both commands accept four-byte payloads.
+
+Successfully commanded idle and closed-loop states through CAN.
+State transitions were confirmed through heartbeat feedback.
+
+Automatic Watchdog Feeding
+
+Configuration:
+- Command frequency: 50 Hz
+- Command interval: 20 ms
+- Watchdog timeout: 500 ms
+- Commanded torque: 0 Nm
+
+Continuous torque commands maintained closed-loop operation.
+
+Interrupting transmission caused watchdog expiration and
+transition to idle.
+
+Confirmed that periodic Set Input Torque commands
+automatically feed the driver watchdog.
+
+Result: PASS
+
+5. Nonzero Torque Validation
+
+Test parameters:
+- Torque control mode (1)
+- Passthrough input mode (1)
+- Commanded torque: -0.05 Nm
+- Test duration: 2 s
+- Motor torque constant: 0.097 Nm/A
+- Gear ratio: 8:1
+- Lever arm: 73.43 mm
+
+### Results
+
+| Parameter | USB | CAN |
+|---|---:|---:|
+| Input torque (Nm) | -0.050 | -0.050 |
+| Iq setpoint (A) | -0.515 | -0.515 |
+| Net scale reading (g) | 500 | ~480 |
+| Output torque (Nm) | 0.360 | ~0.346 |
+| Ideal output torque (Nm) | 0.400 | 0.400 |
+| Static torque transmission ratio | 90.0% | ~86.4% |
+
+Expected current:
+
+Iq = T / Kt
+   = -0.05 / 0.097
+   = -0.515 A
+
+Measured CAN-controlled output torque:
+
+T = m * g * r
+  = 0.480 * 9.81 * 0.07343
+  = 0.346 Nm
+
+CAN scale reading was approximately 4% lower than the
+previous USB measurement.
+
+Confirmed equivalent CAN and USB torque scaling at the
+tested operating point. Torque commands represent
+rotor-side torque.
+
+## 8. Conclusion
+
+Fundamental single-actuator CAN operations have been
+validated experimentally.
+
+Next stage:
+- Develop reusable SteadyWinCAN library.
+- Separate bus management from actuator-specific logic.
+- Implement joint-side unit conversions.
+- Validate dual-actuator communication.
