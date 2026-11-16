@@ -1,0 +1,12 @@
+idf_component_register(
+    SRCS
+        "CANbus.cpp"
+        "SteadyWinActuator.cpp"
+    INCLUDE_DIRS
+        "include"
+    REQUIRES
+        esp_driver_twai
+    PRIV_REQUIRES
+        log
+        esp_timer
+)
