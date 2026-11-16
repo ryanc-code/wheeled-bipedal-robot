@@ -26,4 +26,7 @@ extern "C" void app_main(void)
              bus.register_motor(motor1) ? "FAIL" : "PASS");
 
     ESP_LOGI("TEST", "Registration test complete");
+
+    bus.begin(GPIO_NUM_21, GPIO_NUM_22, 500000);
+    bus.update();
 }

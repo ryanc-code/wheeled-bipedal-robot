@@ -3,13 +3,17 @@
 #include "esp_log.h"
 #include "esp_twai.h"
 #include "esp_twai_onchip.h"
-
+#include <inttypes.h>
+#include "freertos/FreeRTOS.h"
+// This function registers a motor in
 bool CANbus::register_motor(SteadyWinActuator& motor) {
     uint8_t motor_nodeID = motor.getNodeID();
+    // Node ID can be up to 63
     if (motor_nodeID>= 64){
         ESP_LOGE("CANbus", "Out of bounds NodeID");
         return false;
     }
+    // Guard against rewriting an actuator object that has already registered it's nodeID
     if (motors[motor_nodeID] != nullptr) {
         ESP_LOGE("CANbus", "NodeID already exists");
         return false;
@@ -18,10 +22,38 @@ bool CANbus::register_motor(SteadyWinActuator& motor) {
     return true;
 }
 
+// The callback function, which runs when when the frame received event occurs
+bool CANbus::twai_rx_cb(twai_node_handle_t handle, const twai_rx_done_event_data_t *edata, void *user_ctx) {
+    // Because we passed in this in the register of the callback function, we can use static_cast to access the CANbus object
+    CANbus* bus = static_cast<CANbus*>(user_ctx);
+    ReceivedFrame frame = {};
+    // This tells the function "twai_node_receive_from_isr" where to write the payload data
+    twai_frame_t rx_frame = {};
+        rx_frame.buffer = frame.data;
+        rx_frame.buffer_len = sizeof(frame.data);
+    // receive can frames from the ISR
+    if (ESP_OK == twai_node_receive_from_isr(handle, &rx_frame)) {
+        // This writes the header into frame.header
+        frame.header = rx_frame.header;
+        BaseType_t task_woken = pdFALSE;
+        BaseType_t queued = xQueueSendFromISR(
+            bus->rx_queue, &frame, &task_woken);
+        return task_woken == pdTRUE;
+    }
+    return false;
+}
+
+// Initilize the CAN bus node(driver/twai.h)
 esp_err_t CANbus::begin(gpio_num_t TX_GPIO, gpio_num_t RX_GPIO, int BAUDRATE) {
+    // Guard against reconfiguring the node handle
     if (node_handle != nullptr) {
         ESP_LOGE("CANbus", "Already configured");
         return ESP_ERR_INVALID_STATE;
+    }
+    // 32 refers to the length of the queue, ReceivedFrame is the struct type that frames are stored as
+    rx_queue = xQueueCreate(32, sizeof(ReceivedFrame));
+    if (rx_queue == nullptr) {
+        return ESP_ERR_NO_MEM;
     }
     twai_onchip_node_config_t node_config = {};
     node_config.io_cfg.tx = TX_GPIO;             // TWAI TX GPIO pin
@@ -30,18 +62,67 @@ esp_err_t CANbus::begin(gpio_num_t TX_GPIO, gpio_num_t RX_GPIO, int BAUDRATE) {
     node_config.tx_queue_depth = 5;        // Transmit queue depth set to 5
     esp_err_t result = twai_new_node_onchip(&node_config, &node_handle);
     if (result != ESP_OK) {
+        vQueueDelete(rx_queue);
+        rx_queue = nullptr;
         return result;
     }
-    result = twai_node_enable(node_handle);
-    if (result != ESP_OK) {
-        clean_up_result = twai_node_delete(node_handle);
-        if (clean_up_result == ESP_OK){
+    // Initializes the callback event in the twai_node
+    twai_event_callbacks_t user_callback = {};
+    user_callback.on_rx_done = twai_rx_cb;
+
+    esp_err_t register_result = twai_node_register_event_callbacks(node_handle, &user_callback, this);
+    if (register_result != ESP_OK) {
+        ESP_LOGE("CANbus", "Callback register failed: %s",
+                 esp_err_to_name(register_result));
+        vQueueDelete(rx_queue);
+        rx_queue = nullptr;
+        // Clean up the node incase something goes wrong
+        esp_err_t cleanup_result = twai_node_delete(node_handle);
+        if (cleanup_result == ESP_OK){
             node_handle = nullptr;
         } else {
+            ESP_LOGE("CANbus", "Cleanup failed: %s",
+                 esp_err_to_name(cleanup_result));
+        }
+        // Register the result of trying to register the event callback function
+        return register_result;
+    }
+    // Enable the twai node
+    result = twai_node_enable(node_handle);
+    if (result != ESP_OK) {
+        vQueueDelete(rx_queue);
+        rx_queue = nullptr;
+        // Clean up the node incase something goes wrong
+        esp_err_t cleanup_result = twai_node_delete(node_handle);
+        if (cleanup_result == ESP_OK){
+            //Reset node_handle
+            node_handle = nullptr;
+        } else {
+            // Log the result of deleting the twai_node
             ESP_LOGE("CANbus", "Cleanup failed: %s",
                  esp_err_to_name(cleanup_result));
         }
         return result;
     }
     return ESP_OK;
+}
+// Update function for processing the saved can frames
+void CANbus::update() {
+    // Guard against calling xQueueReceive from
+    if (rx_queue == nullptr) {
+        ESP_LOGE("CANbus", "Receive queue not intialized");
+        return;
+    };
+
+    ReceivedFrame frame = {};
+    int i = 0;
+    // Process only up to 32 frames at a time (i <32 condition is placed before xQueueReceive())
+    while (i < 32 && xQueueReceive(rx_queue, &frame, 0) == pdTRUE){
+        i++;
+        uint32_t dlc = frame.header.dlc;
+        uint32_t id = frame.header.id;
+        ESP_LOGI("CANbus", "ID: 0x%03" PRIX32 " DLC: %" PRIu32, id, dlc);
+    }
+    return;
+
 }
