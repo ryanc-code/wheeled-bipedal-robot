@@ -1,0 +1,58 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editor settings and temporary files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.bak
+*.tmp
+
+# Python environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ESP-IDF build outputs
+build/
+sdkconfig.old
+managed_components/
+
+# Local ESP-IDF tools
+.espressif/
+
+# CMake generated files
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+install_manifest.txt
+CTestTestfile.cmake
+compile_commands.json
+
+# Compiled artifacts
+*.o
+*.a
+*.elf
+*.map
+*.exe
+
+# Language-server caches
+.cache/
+.clangd/
+.ccls-cache/
+
+# Logs
+*.log
+
+# Windows metadata
+Thumbs.db
+Desktop.ini
