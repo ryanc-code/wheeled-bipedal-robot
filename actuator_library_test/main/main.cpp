@@ -1,6 +1,8 @@
 #include "CANbus.h"
 #include "SteadyWinActuator.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 extern "C" void app_main(void)
 {
@@ -27,6 +29,15 @@ extern "C" void app_main(void)
 
     ESP_LOGI("TEST", "Registration test complete");
 
-    bus.begin(GPIO_NUM_21, GPIO_NUM_22, 500000);
-    bus.update();
+    esp_err_t begin_result = bus.begin(GPIO_NUM_21, GPIO_NUM_22, 500000);
+    if (begin_result != ESP_OK) {
+        ESP_LOGE("APP", "CAN initialization failed: %s", esp_err_to_name(begin_result));
+        return;
+    }
+    while (true) {
+        bus.update();
+
+        vTaskDelay(1);
+    }
+    // TODO: test with live can frames
 }

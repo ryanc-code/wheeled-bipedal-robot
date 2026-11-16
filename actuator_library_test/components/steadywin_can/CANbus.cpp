@@ -60,6 +60,7 @@ esp_err_t CANbus::begin(gpio_num_t TX_GPIO, gpio_num_t RX_GPIO, int BAUDRATE) {
     node_config.io_cfg.rx = RX_GPIO;             // TWAI RX GPIO pin
     node_config.bit_timing.bitrate = BAUDRATE;  // 500 kbps
     node_config.tx_queue_depth = 5;        // Transmit queue depth set to 5
+    node_config.timestamp_resolution_hz = 1000000; // Enables timestamp of message arrival
     esp_err_t result = twai_new_node_onchip(&node_config, &node_handle);
     if (result != ESP_OK) {
         vQueueDelete(rx_queue);
@@ -106,6 +107,35 @@ esp_err_t CANbus::begin(gpio_num_t TX_GPIO, gpio_num_t RX_GPIO, int BAUDRATE) {
     }
     return ESP_OK;
 }
+
+// Decode the node_id
+void CANbus::route_frame(const ReceivedFrame& frame) {
+    // rejects extended id, remote. and payloads greater than 8
+    if ((frame.header.ide==true) || (frame.header.rtr == true) || (frame.header.dlc > 8)) {
+        ESP_LOGI("CANbus", "Invalid CAN frame detected");
+        return;
+    }
+    // Check that the full identifier exists
+    if (frame.header.id > 0x7FF){
+        ESP_LOGI("CANbus", "Invalid NodeID detected");
+        return;
+    }
+    // Decode the node id and command bits, based on GDS68 documentation
+    uint8_t node_id = frame.header.id >> 5;
+    uint8_t command = frame.header.id & 0x1F;
+
+    // check if motor exists
+    SteadyWinActuator* motor = motors[node_id];
+    if (motor == nullptr) {
+        ESP_LOGE("CANbus", "Actuator not initialized");
+        return;
+    }
+    // Directly hands off the frame to the motor for processing and decoding
+    motor->handle_frame(command, frame.data, static_cast<uint8_t>(frame.header.dlc), static_cast<uint64_t>(frame.header.timestamp));
+    ESP_LOGD("CANbus", "Node: %u Command: 0x%02X",
+        static_cast<unsigned>(node_id),
+        static_cast<unsigned>(command));
+}
 // Update function for processing the saved can frames
 void CANbus::update() {
     // Guard against calling xQueueReceive from
@@ -121,7 +151,8 @@ void CANbus::update() {
         i++;
         uint32_t dlc = frame.header.dlc;
         uint32_t id = frame.header.id;
-        ESP_LOGI("CANbus", "ID: 0x%03" PRIX32 " DLC: %" PRIu32, id, dlc);
+        ESP_LOGD("CANbus", "ID: 0x%03" PRIX32 " DLC: %" PRIu32, id, dlc);
+        route_frame(frame);
     }
     return;
 
