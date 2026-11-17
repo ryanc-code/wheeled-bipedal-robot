@@ -3,6 +3,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_timer.h"
 
 extern "C" void app_main(void)
 {
@@ -34,9 +35,17 @@ extern "C" void app_main(void)
         ESP_LOGE("APP", "CAN initialization failed: %s", esp_err_to_name(begin_result));
         return;
     }
+    bool first_check = true;
+    bool previous_health = false;
     while (true) {
         bus.update();
+        uint64_t now_us = static_cast<uint64_t>(esp_timer_get_time());
 
+        bool healthy = motor1.isHealthy(now_us);
+
+        if (first_check || healthy != previous_health) {
+            ESP_LOGI("APP", "Motor 1 heartbeat health: %s", healthy ? "OK" : "NOT OK");
+        }
         vTaskDelay(1);
     }
     // TODO: test with live can frames
