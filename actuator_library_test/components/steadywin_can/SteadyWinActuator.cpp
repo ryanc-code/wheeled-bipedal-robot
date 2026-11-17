@@ -1,20 +1,67 @@
 #include "SteadyWinActuator.h"
 #include <stdint.h>
+#include <cstring>
+#include <cmath>
+#include "esp_log.h"
 
 SteadyWinActuator::SteadyWinActuator(uint8_t nodeID_) : nodeID(nodeID_) {}
 
 uint8_t SteadyWinActuator::getNodeID() const {
     return nodeID;
 }
+
+
+float SteadyWinActuator::getRotorPosRev() const {
+    return rotor_position;
+}
+float SteadyWinActuator::getRotorVelRevPerSec() const {
+    return rotor_velocity;
+}
+float SteadyWinActuator::getMotorTemp() const {
+    return motor_temp;
+}
+float SteadyWinActuator::getFetTemp() const {
+    return fet_temp;
+}
+
+float SteadyWinActuator::getIqSetpointA() const {
+    return Iq_setpoint;
+}
+
+float SteadyWinActuator::getIqMeasuredA() const {
+    return Iq_measured;
+}
+
+bool SteadyWinActuator::isHeartbeatFresh(uint64_t current_us) const {
+    return heartbeat.isFresh(current_us, timeout_us);
+}
+
+// Initial bench thresholds; validate against the configured feedback rates.
+bool SteadyWinActuator::isEncoderFresh(uint64_t current_us) const {
+    return encoder.isFresh(current_us, 50000);
+}
+
+bool SteadyWinActuator::isTemperatureFresh(uint64_t current_us) const {
+    return temperature.isFresh(current_us, 500000);
+}
+
+bool SteadyWinActuator::isIqFresh(uint64_t current_us) const {
+    return iq.isFresh(current_us, 50000);
+}
+
+uint8_t SteadyWinActuator::getAxisState() const {
+    return axis_state;
+}
 void SteadyWinActuator::handle_frame(uint8_t command, const uint8_t* data, uint8_t length, uint64_t received_at_us) {
     if (data == nullptr) {
         return;
     }
+    if (length != 8) {
+        ESP_LOGE("Actuator", "CAN payload not 8 bytes");
+        return;
+    }
     switch (command) {
         case 0x01: {
-            if (length != 8) {
-                return;
-            }
             axis_error =
                 static_cast<uint32_t>(data[0]) |
                 (static_cast<uint32_t>(data[1]) << 8) |
@@ -23,23 +70,52 @@ void SteadyWinActuator::handle_frame(uint8_t command, const uint8_t* data, uint8
             axis_state = data[4];
             heartbeat_flags = data[5];
             heartbeat_life = data[7];
-            heartbeat_received = true;
-            last_heartbeat_us = received_at_us;
+            heartbeat.markReceived(received_at_us);
+            break;
+        }
+        case 0x09: {
+            float position;
+            float velocity;
+            std::memcpy(&position, data, sizeof(position));
+            std::memcpy(&velocity, &data[4], sizeof(velocity));
+            if (!std::isfinite(position) || !std::isfinite(velocity)) {
+                return;
+            }
+            rotor_position = position;
+            rotor_velocity = velocity;
+            encoder.markReceived(received_at_us);
+            break;
+        }
+        case 0x15: {
+            float motor_temp_;
+            float fet_temp_;
+            std::memcpy(&motor_temp_, data, sizeof(motor_temp_));
+            std::memcpy(&fet_temp_, &data[4], sizeof(fet_temp_));
+            if (!std::isfinite(motor_temp_) || !std::isfinite(fet_temp_)) {
+                return;
+            }
+            motor_temp = motor_temp_;
+            fet_temp = fet_temp_;
+            temperature.markReceived(received_at_us);
+            break;
+        }
+        case 0x14: {
+            float Iq_setpoint_;
+            float Iq_measured_;
+            std::memcpy(&Iq_setpoint_, data, sizeof(Iq_setpoint_));
+            std::memcpy(&Iq_measured_, &data[4], sizeof(Iq_measured_));
+            if (!std::isfinite(Iq_setpoint_) || !std::isfinite(Iq_measured_)) {
+                return;
+            }
+            Iq_measured = Iq_measured_;
+            Iq_setpoint = Iq_setpoint_;
+            iq.markReceived(received_at_us);
             break;
         }
         default:
             break;
     }
-    
-}
-// Checks to see if the heartbeat is fresh
-bool SteadyWinActuator::isHeartbeatFresh(uint64_t current_us) const {
-    // reject when the hearbeat hasn't been received or impossible circumstances
-    if (!heartbeat_received || current_us < last_heartbeat_us) {
-        return false;
-    }
-    // timeout_us is a private member
-    return (current_us - last_heartbeat_us) <= timeout_us;
+
 }
 
 // Checks if the heartbeat reported axis has an error, or if any of the flags are flagged
