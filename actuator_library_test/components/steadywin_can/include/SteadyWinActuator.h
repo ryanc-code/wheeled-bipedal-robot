@@ -1,11 +1,14 @@
 #pragma once
 
 #include <stdint.h>
+#include <esp_err.h>
+class CANbus;
 
 
 class SteadyWinActuator {
     private:
         const uint8_t nodeID;
+        CANbus& bus;
         uint32_t axis_error = 0;
         uint8_t axis_state = 0;
         uint8_t heartbeat_flags = 0;
@@ -17,7 +20,6 @@ class SteadyWinActuator {
         float fet_temp = 0.0f; // deg C
         float Iq_setpoint = 0.0f; // the target current (amps) the driver is trying to achieve
         float Iq_measured = 0.0f;
-
         struct FeedbackStatus {
             bool received = false;
             uint64_t last_received_us = 0;
@@ -40,7 +42,7 @@ class SteadyWinActuator {
         FeedbackStatus iq;
 
     public:
-        SteadyWinActuator(uint8_t nodeID_);
+        SteadyWinActuator(uint8_t nodeID_, CANbus& bus_);
         // Getter function for the actuator nodeID
         uint8_t getNodeID() const;
         float getRotorPosRev() const;
@@ -50,6 +52,8 @@ class SteadyWinActuator {
         float getIqSetpointA() const;
         float getIqMeasuredA() const;
         uint8_t getAxisState() const;
+        esp_err_t requestIdle() const;
+        esp_err_t requestClosedControl() const;
 
         bool isEncoderFresh(uint64_t current_us) const;
         bool isTemperatureFresh(uint64_t current_us) const;

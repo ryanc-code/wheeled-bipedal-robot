@@ -3,119 +3,148 @@
 #include <cstring>
 #include <cmath>
 #include "esp_log.h"
+#include "CANbus.h"
+#include "esp_twai.h"
 
-SteadyWinActuator::SteadyWinActuator(uint8_t nodeID_) : nodeID(nodeID_) {}
+SteadyWinActuator::SteadyWinActuator(uint8_t nodeID_, CANbus& bus_) : nodeID(nodeID_), bus(bus_) {}
 
-uint8_t SteadyWinActuator::getNodeID() const {
+uint8_t SteadyWinActuator::getNodeID() const
+{
     return nodeID;
 }
 
-
-float SteadyWinActuator::getRotorPosRev() const {
+float SteadyWinActuator::getRotorPosRev() const
+{
     return rotor_position;
 }
-float SteadyWinActuator::getRotorVelRevPerSec() const {
+float SteadyWinActuator::getRotorVelRevPerSec() const
+{
     return rotor_velocity;
 }
-float SteadyWinActuator::getMotorTemp() const {
+float SteadyWinActuator::getMotorTemp() const
+{
     return motor_temp;
 }
-float SteadyWinActuator::getFetTemp() const {
+float SteadyWinActuator::getFetTemp() const
+{
     return fet_temp;
 }
 
-float SteadyWinActuator::getIqSetpointA() const {
+float SteadyWinActuator::getIqSetpointA() const
+{
     return Iq_setpoint;
 }
 
-float SteadyWinActuator::getIqMeasuredA() const {
+float SteadyWinActuator::getIqMeasuredA() const
+{
     return Iq_measured;
 }
 
-bool SteadyWinActuator::isHeartbeatFresh(uint64_t current_us) const {
+bool SteadyWinActuator::isHeartbeatFresh(uint64_t current_us) const
+{
     return heartbeat.isFresh(current_us, timeout_us);
 }
 
 // Initial bench thresholds; validate against the configured feedback rates.
-bool SteadyWinActuator::isEncoderFresh(uint64_t current_us) const {
+bool SteadyWinActuator::isEncoderFresh(uint64_t current_us) const
+{
     return encoder.isFresh(current_us, 50000);
 }
 
-bool SteadyWinActuator::isTemperatureFresh(uint64_t current_us) const {
+bool SteadyWinActuator::isTemperatureFresh(uint64_t current_us) const
+{
     return temperature.isFresh(current_us, 500000);
 }
 
-bool SteadyWinActuator::isIqFresh(uint64_t current_us) const {
+bool SteadyWinActuator::isIqFresh(uint64_t current_us) const
+{
     return iq.isFresh(current_us, 50000);
 }
 
-uint8_t SteadyWinActuator::getAxisState() const {
+uint8_t SteadyWinActuator::getAxisState() const
+{
     return axis_state;
 }
-void SteadyWinActuator::handle_frame(uint8_t command, const uint8_t* data, uint8_t length, uint64_t received_at_us) {
-    if (data == nullptr) {
+void SteadyWinActuator::handle_frame(uint8_t command, const uint8_t *data, uint8_t length, uint64_t received_at_us)
+{
+    if (data == nullptr)
+    {
         return;
     }
-    if (length != 8) {
+    if (length != 8)
+    {
         ESP_LOGE("Actuator", "CAN payload not 8 bytes");
         return;
     }
-    switch (command) {
-        case 0x01: {
-            axis_error =
-                static_cast<uint32_t>(data[0]) |
-                (static_cast<uint32_t>(data[1]) << 8) |
-                (static_cast<uint32_t>(data[2]) << 16) |
-                (static_cast<uint32_t>(data[3]) << 24);
-            axis_state = data[4];
-            heartbeat_flags = data[5];
-            heartbeat_life = data[7];
-            heartbeat.markReceived(received_at_us);
-            break;
-        }
-        case 0x09: {
-            float position;
-            float velocity;
-            std::memcpy(&position, data, sizeof(position));
-            std::memcpy(&velocity, &data[4], sizeof(velocity));
-            if (!std::isfinite(position) || !std::isfinite(velocity)) {
-                return;
-            }
-            rotor_position = position;
-            rotor_velocity = velocity;
-            encoder.markReceived(received_at_us);
-            break;
-        }
-        case 0x15: {
-            float motor_temp_;
-            float fet_temp_;
-            std::memcpy(&motor_temp_, data, sizeof(motor_temp_));
-            std::memcpy(&fet_temp_, &data[4], sizeof(fet_temp_));
-            if (!std::isfinite(motor_temp_) || !std::isfinite(fet_temp_)) {
-                return;
-            }
-            motor_temp = motor_temp_;
-            fet_temp = fet_temp_;
-            temperature.markReceived(received_at_us);
-            break;
-        }
-        case 0x14: {
-            float Iq_setpoint_;
-            float Iq_measured_;
-            std::memcpy(&Iq_setpoint_, data, sizeof(Iq_setpoint_));
-            std::memcpy(&Iq_measured_, &data[4], sizeof(Iq_measured_));
-            if (!std::isfinite(Iq_setpoint_) || !std::isfinite(Iq_measured_)) {
-                return;
-            }
-            Iq_measured = Iq_measured_;
-            Iq_setpoint = Iq_setpoint_;
-            iq.markReceived(received_at_us);
-            break;
-        }
-        default:
-            break;
+    switch (command)
+    {
+    case 0x01:
+    {
+        axis_error =
+            static_cast<uint32_t>(data[0]) |
+            (static_cast<uint32_t>(data[1]) << 8) |
+            (static_cast<uint32_t>(data[2]) << 16) |
+            (static_cast<uint32_t>(data[3]) << 24);
+        axis_state = data[4];
+        heartbeat_flags = data[5];
+        heartbeat_life = data[7];
+        heartbeat.markReceived(received_at_us);
+        break;
     }
-
+    case 0x09:
+    {
+        // Pos, Temp and IQ blocks follow the same format.
+        // First, store the data payload in temporary floats
+        float position;
+        float velocity;
+        // use memcpy to preserve data
+        std::memcpy(&position, data, sizeof(position));
+        std::memcpy(&velocity, &data[4], sizeof(velocity));
+        // guard against non-finite data
+        if (!std::isfinite(position) || !std::isfinite(velocity))
+        {
+            return;
+        }
+        // store data in private members
+        rotor_position = position;
+        rotor_velocity = velocity;
+        // from the FeedbackStatus struct, mark data as received with a timestamp
+        encoder.markReceived(received_at_us);
+        break;
+    }
+    case 0x15:
+    {
+        float motor_temp_;
+        float fet_temp_;
+        std::memcpy(&motor_temp_, data, sizeof(motor_temp_));
+        std::memcpy(&fet_temp_, &data[4], sizeof(fet_temp_));
+        if (!std::isfinite(motor_temp_) || !std::isfinite(fet_temp_))
+        {
+            return;
+        }
+        motor_temp = motor_temp_;
+        fet_temp = fet_temp_;
+        temperature.markReceived(received_at_us);
+        break;
+    }
+    case 0x14:
+    {
+        float Iq_setpoint_;
+        float Iq_measured_;
+        std::memcpy(&Iq_setpoint_, data, sizeof(Iq_setpoint_));
+        std::memcpy(&Iq_measured_, &data[4], sizeof(Iq_measured_));
+        if (!std::isfinite(Iq_setpoint_) || !std::isfinite(Iq_measured_))
+        {
+            return;
+        }
+        Iq_measured = Iq_measured_;
+        Iq_setpoint = Iq_setpoint_;
+        iq.markReceived(received_at_us);
+        break;
+    }
+    default:
+        break;
+    }
 }
 
 // Checks if the heartbeat reported axis has an error, or if any of the flags are flagged
@@ -128,4 +157,17 @@ bool SteadyWinActuator::hasFault() const
 bool SteadyWinActuator::isHealthy(uint64_t now_us) const
 {
     return isHeartbeatFresh(now_us) && !hasFault();
+}
+
+esp_err_t SteadyWinActuator::requestIdle() const
+{
+    uint8_t payload[4] = {0x01, 0x00, 0x0, 0x00};
+    uint32_t can_id = (uint32_t(nodeID) << 5) | 0x07;
+    return bus.transmit(can_id, payload, sizeof(payload));
+}
+esp_err_t SteadyWinActuator::requestClosedControl() const
+{
+    uint8_t payload[4] = {0x08, 0x00, 0x0, 0x00};
+    uint32_t can_id = (uint32_t(nodeID) << 5) | 0x07;
+    return bus.transmit(can_id, payload, sizeof(payload));
 }
