@@ -7,6 +7,9 @@
 #include "freertos/queue.h"
 #include <cstddef>
 
+// Library-specific error range; keep distinct from ESP-IDF error codes.
+constexpr esp_err_t STEADYWIN_ERR_TX_SLOT_BUSY = 0x20001;
+
 class SteadyWinActuator;
 
 class CANbus {
@@ -32,9 +35,16 @@ class CANbus {
         QueueHandle_t rx_queue = nullptr;
         QueueHandle_t transmit_status = nullptr;
         void route_frame(const ReceivedFrame& frame);
+        int tx_busy_rejections = 0;
+        int tx_failed_completions = 0;
+        // this is what allows us to have an interrupt safe function
+        portMUX_TYPE diagnostics_mux = portMUX_INITIALIZER_UNLOCKED;
+        uint32_t rx_queue_drops = 0;
+        uint32_t tx_busy_rejections
     public:
         bool register_motor(SteadyWinActuator& motor);
         esp_err_t begin(gpio_num_t TX_GPIO, gpio_num_t RX_GPIO, int BAUDRATE);
         void update();
         esp_err_t transmit(uint32_t can_id, const uint8_t* payload, size_t size);
+        uint32_t getRxQueueDrops();
 };

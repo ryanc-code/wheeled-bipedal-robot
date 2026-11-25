@@ -28,6 +28,7 @@ bool CANbus::register_motor(SteadyWinActuator &motor)
 }
 
 // The callback function, which runs when when the frame received event occurs
+// It returns whether or not a higher priority task was woken; IT DOES NOT return whether or not the queue was successful
 bool CANbus::twai_rx_cb(twai_node_handle_t handle, const twai_rx_done_event_data_t *edata, void *user_ctx)
 {
     // Because we passed in this in the register of the callback function, we can use static_cast to access the CANbus object
@@ -43,11 +44,26 @@ bool CANbus::twai_rx_cb(twai_node_handle_t handle, const twai_rx_done_event_data
         // This writes the header into frame.header
         frame.header = rx_frame.header;
         BaseType_t task_woken = pdFALSE;
-        BaseType_t queued = xQueueSendFromISR(
-            bus->rx_queue, &frame, &task_woken);
+        BaseType_t queued = xQueueSendFromISR(bus->rx_queue, &frame, &task_woken);
+        if (queued != pdPASS) {
+            portENTER_CRITICAL_ISR(&bus->diagnostics_mux);
+            bus->rx_queue_drops ++;
+            portEXIT_CRITICAL_ISR(&bus->diagnostics_mux);
+        }
         return task_woken == pdTRUE;
     }
+
     return false;
+}
+
+// Getter for the rx queue drops, returns a snapshot of the current number of drops
+uint32_t CANbus::getRxQueueDrops()
+{
+    portENTER_CRITICAL(&diagnostics_mux);
+    uint32_t snapshot = rx_queue_drops;
+    portEXIT_CRITICAL(&diagnostics_mux);
+
+    return snapshot;
 }
 
 // Initilize the CAN bus node(driver/twai.h)
@@ -217,6 +233,15 @@ void CANbus::update()
 
 // Transmit function, that takes the generated can id and payload from the actuator object, 
 // Marks the payload slot as full and calls twai_node_transmit
+// ERROR RETURN MEANINGS:
+// Result	Meaning
+// ESP_OK	Accepted for transmission—not confirmed executed
+// STEADYWIN_ERR_TX_SLOT_BUSY	Our persistent slot is occupied
+// ESP_ERR_INVALID_ARG	Null payload, invalid ID, or driver argument error
+// ESP_ERR_INVALID_SIZE	Payload length outside our supported range
+// ESP_ERR_INVALID_STATE	Bus not initialized, or driver state prevents submission
+// ESP_ERR_NOT_SUPPORTED	Driver rejects transmission in its configured mode
+// ESP_ERR_TIMEOUT	Driver queue-space wait expired
 esp_err_t CANbus::transmit(uint32_t can_id, const uint8_t* payload, size_t size)
 {
     if (node_handle == nullptr) {
@@ -228,7 +253,7 @@ esp_err_t CANbus::transmit(uint32_t can_id, const uint8_t* payload, size_t size)
     // Guards against a transmit while a command still hasn't been sent
     if (persistent_frame_filled == true)
     {
-        return ESP_ERR_INVALID_STATE;
+        return STEADYWIN_ERR_TX_SLOT_BUSY;
     }
     if (size > 8 || size == 0) {
         return ESP_ERR_INVALID_SIZE;

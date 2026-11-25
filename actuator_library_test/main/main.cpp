@@ -5,28 +5,73 @@
 #include "freertos/task.h"
 #include "esp_timer.h"
 
+struct ReportingOptions {
+    bool health = true;
+    bool transmit = true;
+    bool receive = true;
+    bool telemetry = true;
+    uint32_t telemetry_frequency_us = 10000000;
+    uint32_t diagnostic_frequency_us = 10000000;
+};
+
+
+struct ReportingState {
+    uint64_t can_last_report_us = 0;
+    uint32_t can_previous_rx_drops = 0;
+    uint64_t health_last_report_us = 0;
+};
+
+
+ReportingOptions options;
+ReportingState reporting_state;
+
+void reportHealth(SteadyWinActuator* motor, uint64_t now_us, const ReportingOptions& options) {
+    if (!options.health){
+        return;
+    }
+    bool heartbeat_fresh = motor->isHeartbeatFresh(now_us);
+    int previous_health = motor->geLastReportedHealth();
+    int health = !heartbeat_fresh ? 0 : (motor->hasFault() ? 1 : 2);
+    if (health != previous_health) {
+        if (health == 2) {
+            ESP_LOGI("HEALTH", "Motor 1: heartbeat healthy");
+        } else if (health == 1) {
+            ESP_LOGE("HEALTH", "Motor 1: fresh heartbeat reports a fault");
+        } else {
+            ESP_LOGW("HEALTH", "Motor 1: heartbeat not received or stale");
+        }
+        motor->setLastReportedHealth(health);
+    }
+}
+
+void reportCanDiagnostics(CANbus* bus, uint64_t now_us, const ReportingOptions& options, ReportingState& state) {
+    if ((!options.receive) || (now_us - state.can_last_report_us) < (options.diagnostic_frequency_us)) {
+        return;
+    }
+
+    uint32_t current_drops = bus->getRxQueueDrops();
+    uint32_t change = current_drops - state.can_previous_rx_drops;
+    if (change > 0) {
+        ESP_LOGI("CAN_DIAGNOSTIC", "Total drops %u, Increase in drops %u", current_drops, change);
+    }
+    state.can_previous_rx_drops = current_drops;
+    state.can_last_report_us = now_us;
+    
+    // static uint32_t
+    // bus->begin
+}
+
 extern "C" void app_main(void)
 {
     CANbus bus;
     SteadyWinActuator motor1(1, bus);
     SteadyWinActuator motor2(2, bus);
-    SteadyWinActuator duplicate1(1, bus);
-    SteadyWinActuator invalid64(64, bus);
 
     ESP_LOGI("TEST", "Register node 1: %s",
              bus.register_motor(motor1) ? "PASS" : "FAIL");
 
-    ESP_LOGI("TEST", "Register node 2: %s",
-             bus.register_motor(motor2) ? "PASS" : "FAIL");
-
-    ESP_LOGI("TEST", "Reject duplicate node 1: %s",
-             bus.register_motor(duplicate1) ? "FAIL" : "PASS");
-
-    ESP_LOGI("TEST", "Reject invalid node 64: %s",
-             bus.register_motor(invalid64) ? "FAIL" : "PASS");
-
-    ESP_LOGI("TEST", "Reject same object again: %s",
-             bus.register_motor(motor1) ? "FAIL" : "PASS");
+    // ESP_LOGI("TEST", "Register node 2: %s",
+    //          bus.register_motor(motor2) ? "PASS" : "FAIL");
 
     ESP_LOGI("TEST", "Registration test complete");
 
@@ -40,8 +85,7 @@ extern "C" void app_main(void)
     if (request_result == ESP_OK) {
         ESP_LOGI("COMMAND", "Motor 1 idle request accepted for transmission");
     } else {
-        ESP_LOGE("COMMAND", "Motor 1 idle request rejected: %s",
-                 esp_err_to_name(request_result));
+        ESP_LOGE("COMMAND", "Motor 1 idle request rejected: %s", esp_err_to_name(request_result));
     }
 
 

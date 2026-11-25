@@ -13,6 +13,17 @@ uint8_t SteadyWinActuator::getNodeID() const
     return nodeID;
 }
 
+
+int SteadyWinActuator::getHealth() const
+{
+    return health;
+}
+int SteadyWinActuator::getLastReportedHealth() const {
+    return last_reported_health;
+}
+void SteadyWinActuator::setLastReportedHealth(int value) {
+    last_reported_health = value;
+}
 float SteadyWinActuator::getRotorPosRev() const
 {
     return rotor_position;
@@ -170,4 +181,15 @@ esp_err_t SteadyWinActuator::requestClosedControl() const
     uint8_t payload[4] = {0x08, 0x00, 0x0, 0x00};
     uint32_t can_id = (uint32_t(nodeID) << 5) | 0x07;
     return bus.transmit(can_id, payload, sizeof(payload));
+}
+
+esp_err_t SteadyWinActuator::setTorqueNm(float rotor_torque_nm) const {
+    if (!std::isfinite(rotor_torque_nm)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t payload[4] = {};
+    std::memcpy(&payload, &rotor_torque_nm, sizeof(rotor_torque_nm));
+    uint32_t can_id = (nodeID << 5) | 0x0E;
+    return bus.transmit(can_id, payload, sizeof(payload));
+    
 }

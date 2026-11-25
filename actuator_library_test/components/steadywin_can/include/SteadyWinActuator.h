@@ -20,6 +20,8 @@ class SteadyWinActuator {
         float fet_temp = 0.0f; // deg C
         float Iq_setpoint = 0.0f; // the target current (amps) the driver is trying to achieve
         float Iq_measured = 0.0f;
+        int health;
+        int last_reported_health;
         struct FeedbackStatus {
             bool received = false;
             uint64_t last_received_us = 0;
@@ -40,9 +42,14 @@ class SteadyWinActuator {
         FeedbackStatus encoder;
         FeedbackStatus temperature;
         FeedbackStatus iq;
+    
 
     public:
         SteadyWinActuator(uint8_t nodeID_, CANbus& bus_);
+        int getHealth() const;
+        // These are peractuators functions that are used to monitor any changes in health
+        int getLastReportedHealth() const;
+        void setLastReportedHealth(int value);
         // Getter function for the actuator nodeID
         uint8_t getNodeID() const;
         float getRotorPosRev() const;
@@ -54,6 +61,7 @@ class SteadyWinActuator {
         uint8_t getAxisState() const;
         esp_err_t requestIdle() const;
         esp_err_t requestClosedControl() const;
+        esp_err_t setTorqueNm(float rotor_torque_nm) const;
 
         bool isEncoderFresh(uint64_t current_us) const;
         bool isTemperatureFresh(uint64_t current_us) const;
