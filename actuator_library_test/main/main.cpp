@@ -19,47 +19,70 @@ struct ReportingState {
     uint64_t can_last_report_us = 0;
     uint32_t can_previous_rx_drops = 0;
     uint64_t health_last_report_us = 0;
+    uint32_t can_previous_tx_busy_rejections = 0;
+    uint32_t can_previous_tx_failed_completions = 0;
 };
 
 
 ReportingOptions options;
 ReportingState reporting_state;
 
+// This function is responsible for reporting the health of a specified motor object
 void reportHealth(SteadyWinActuator* motor, uint64_t now_us, const ReportingOptions& options) {
     if (!options.health){
         return;
     }
+    // compares current health/heartbeat setting with previous
     bool heartbeat_fresh = motor->isHeartbeatFresh(now_us);
-    int previous_health = motor->geLastReportedHealth();
+    int previous_health = motor->getLastReportedHealth();
     int health = !heartbeat_fresh ? 0 : (motor->hasFault() ? 1 : 2);
+    // prints out a log if error is detected
     if (health != previous_health) {
         if (health == 2) {
             ESP_LOGI("HEALTH", "Motor 1: heartbeat healthy");
         } else if (health == 1) {
             ESP_LOGE("HEALTH", "Motor 1: fresh heartbeat reports a fault");
         } else {
-            ESP_LOGW("HEALTH", "Motor 1: heartbeat not received or stale");
+            ESP_LOGE("HEALTH", "Motor 1: heartbeat not received or stale");
         }
         motor->setLastReportedHealth(health);
     }
 }
 
+// This reports rx and tx function health, including dropped or rejected frames
 void reportCanDiagnostics(CANbus* bus, uint64_t now_us, const ReportingOptions& options, ReportingState& state) {
-    if ((!options.receive) || (now_us - state.can_last_report_us) < (options.diagnostic_frequency_us)) {
+    // this guard checks when a log should be printed
+    if ((now_us - state.can_last_report_us) < (options.diagnostic_frequency_us)) {
         return;
     }
 
-    uint32_t current_drops = bus->getRxQueueDrops();
-    uint32_t change = current_drops - state.can_previous_rx_drops;
-    if (change > 0) {
-        ESP_LOGI("CAN_DIAGNOSTIC", "Total drops %u, Increase in drops %u", current_drops, change);
+    uint32_t current_rx_drops = bus->getRxQueueDrops();
+    uint32_t tx_rejections = bus->getTxBusyRejections();
+    uint32_t tx_failed_completions = bus->getTxFailedCompletions();
+
+    uint32_t change_in_rx_drops = current_rx_drops - state.can_previous_rx_drops;
+    uint32_t change_in_tx_failed_completions =  tx_failed_completions- state.can_previous_tx_failed_completions;
+    uint32_t change_in_tx_rejections =  tx_rejections- state.can_previous_tx_busy_rejections;
+    if (options.receive && change_in_rx_drops > 0) {
+        ESP_LOGI("CAN_DIAGNOSTIC", "Total rx drops %u, Increase in rx drops %u", current_rx_drops, change_in_rx_drops);
     }
-    state.can_previous_rx_drops = current_drops;
+    if (options.transmit && change_in_tx_failed_completions > 0) 
+        ESP_LOGI("CAN_DIAGNOSTIC", "Total tx failed completions %u, Increase in failed completions %u", tx_failed_completions, change_in_tx_failed_completions);
+        
+    if (options.transmit && change_in_tx_rejections> 0) {
+        ESP_LOGI("CAN_DIAGNOSTIC", "Total tx frame rejections %u, Increase in frame rejections %u", tx_rejections, change_in_tx_rejections);
+        
+    }
+    state.can_previous_rx_drops = current_rx_drops;
+    state.can_previous_tx_failed_completions = tx_failed_completions;
+    state.can_previous_tx_busy_rejections = tx_rejections;
     state.can_last_report_us = now_us;
-    
+
+
+
     // static uint32_t
     // bus->begin
-}
+
 
 extern "C" void app_main(void)
 {

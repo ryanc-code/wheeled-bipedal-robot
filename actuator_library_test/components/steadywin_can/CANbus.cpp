@@ -57,12 +57,26 @@ bool CANbus::twai_rx_cb(twai_node_handle_t handle, const twai_rx_done_event_data
 }
 
 // Getter for the rx queue drops, returns a snapshot of the current number of drops
-uint32_t CANbus::getRxQueueDrops()
+uint32_t CANbus::getRxQueueDrops() const
 {
     portENTER_CRITICAL(&diagnostics_mux);
     uint32_t snapshot = rx_queue_drops;
     portEXIT_CRITICAL(&diagnostics_mux);
 
+    return snapshot;
+}
+
+// Getter for the tx busy rejectionsdrops, returns a snapshot of the current number of drops
+uint32_t CANbus::getTxBusyRejections() const
+{
+    uint32_t snapshot = tx_busy_rejections;
+    return snapshot;
+}
+
+// Getter for the tx failed completions , returns a snapshot of the current number of drops
+uint32_t CANbus::getTxFailedCompletions() const
+{
+    uint32_t snapshot = tx_failed_completions;
     return snapshot;
 }
 
@@ -207,6 +221,8 @@ void CANbus::update()
         if (is_transmitted == false && persistent_frame_filled == true) {
             persistent_frame_filled = false;
             ESP_LOGE("CANbus", "Transmit failed");
+            // increase the counter for failed transmits
+            tx_failed_completions++;
         }
     }
     
@@ -252,7 +268,9 @@ esp_err_t CANbus::transmit(uint32_t can_id, const uint8_t* payload, size_t size)
     }
     // Guards against a transmit while a command still hasn't been sent
     if (persistent_frame_filled == true)
-    {
+    {   
+        //increase the tx_busy counter
+        tx_busy_rejections++;
         return STEADYWIN_ERR_TX_SLOT_BUSY;
     }
     if (size > 8 || size == 0) {
