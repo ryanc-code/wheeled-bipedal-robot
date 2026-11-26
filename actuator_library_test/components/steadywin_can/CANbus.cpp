@@ -103,6 +103,15 @@ esp_err_t CANbus::begin(gpio_num_t TX_GPIO, gpio_num_t RX_GPIO, int BAUDRATE)
         rx_queue = nullptr;
         return ESP_ERR_NO_MEM;
     }
+    transmit_error = xQueueCreate(8, sizeof(twai_error_flags_t));
+    if (transmit_error == nullptr)
+    {
+        vQueueDelete(rx_queue);
+        vQueueDelete(transmit_status);
+        rx_queue = nullptr;
+        transmit_status = nullptr;
+        return ESP_ERR_NO_MEM;
+    }
     twai_onchip_node_config_t node_config = {};
     node_config.io_cfg.tx = TX_GPIO;               // TWAI TX GPIO pin
     node_config.io_cfg.rx = RX_GPIO;               // TWAI RX GPIO pin
@@ -115,8 +124,10 @@ esp_err_t CANbus::begin(gpio_num_t TX_GPIO, gpio_num_t RX_GPIO, int BAUDRATE)
     {
         vQueueDelete(rx_queue);
         vQueueDelete(transmit_status);
+        vQueueDelete(transmit_error);
         rx_queue = nullptr;
         transmit_status = nullptr;
+        transmit_error = nullptr;
         return result;
     }
     // Initializes the callback events in the twai_node
@@ -124,6 +135,7 @@ esp_err_t CANbus::begin(gpio_num_t TX_GPIO, gpio_num_t RX_GPIO, int BAUDRATE)
     // Register the callbacks I wrote
     user_callback.on_rx_done = twai_rx_cb;
     user_callback.on_tx_done = twai_tx_cb;
+    user_callback.on_error = twai_error_cb;
     esp_err_t register_result = twai_node_register_event_callbacks(node_handle, &user_callback, this);
     if (register_result != ESP_OK)
     {
@@ -131,8 +143,10 @@ esp_err_t CANbus::begin(gpio_num_t TX_GPIO, gpio_num_t RX_GPIO, int BAUDRATE)
                  esp_err_to_name(register_result));
         vQueueDelete(rx_queue);
         vQueueDelete(transmit_status);
+        vQueueDelete(transmit_error);
         rx_queue = nullptr;
         transmit_status = nullptr;
+        transmit_error = nullptr;
         // Clean up the node incase something goes wrong
         esp_err_t cleanup_result = twai_node_delete(node_handle);
         if (cleanup_result == ESP_OK)
@@ -153,8 +167,10 @@ esp_err_t CANbus::begin(gpio_num_t TX_GPIO, gpio_num_t RX_GPIO, int BAUDRATE)
     {
         vQueueDelete(rx_queue);
         vQueueDelete(transmit_status);
+        vQueueDelete(transmit_error);
         rx_queue = nullptr;
         transmit_status = nullptr;
+        transmit_error = nullptr;
         // Clean up the node incase something goes wrong
         esp_err_t cleanup_result = twai_node_delete(node_handle);
         if (cleanup_result == ESP_OK)
@@ -208,7 +224,7 @@ void CANbus::route_frame(const ReceivedFrame &frame)
 // Update function for processing the saved can frames
 void CANbus::update()
 {
-    if (rx_queue == nullptr || transmit_status == nullptr) {
+    if (rx_queue == nullptr || transmit_status == nullptr || transmit_error == nullptr) {
         return;
     }
     bool is_transmitted;
@@ -222,18 +238,36 @@ void CANbus::update()
         if (is_transmitted == false && tx_state == TxState::Pending) {
             // if the transmit result failed, and the tx_state was in pending, then that means the overall transmission failed
             tx_state = TxState::Failed;
-            ESP_LOGE("CANbus", "Transmit failed");
+            ESP_LOGE("CANbus", "Transmit failed: ID=0x%03" PRIX32 " node=%u command=0x%02X",
+                     persistent_frame.header.id,
+                     static_cast<unsigned>(persistent_frame.header.id >> 5),
+                     static_cast<unsigned>(persistent_frame.header.id & 0x1F));
             // increase the counter for failed transmits
             tx_failed_completions++;
         }
     }
-    
-    // Guard against calling xQueueReceive from uninitizlied rx queue
-    if (rx_queue == nullptr)
-    {
-        ESP_LOGE("CANbus", "Receive queue not intialized");
-        return;
-    };
+
+    // Error events are independent of TX completion, and may also concern RX.
+    // Bound the work so a noisy bus cannot keep update() here indefinitely.
+    twai_error_flags_t flags = {};
+    for (int i = 0; i < 8 && xQueueReceive(transmit_error, &flags, 0) == pdTRUE; ++i) {
+        ESP_LOGW("CANbus", "TWAI error: flags=0x%08" PRIX32
+                 " arbitration_lost=%u bit=%u form=%u stuff=%u ack_missing=%u",
+                 flags.val, static_cast<unsigned>(flags.arb_lost),
+                 static_cast<unsigned>(flags.bit_err), static_cast<unsigned>(flags.form_err),
+                 static_cast<unsigned>(flags.stuff_err), static_cast<unsigned>(flags.ack_err));
+    }
+    portENTER_CRITICAL(&diagnostics_mux);
+    uint32_t dropped_errors = error_queue_drops;
+    uint32_t dropped_completions = completion_queue_drops;
+    error_queue_drops = 0;
+    completion_queue_drops = 0;
+    portEXIT_CRITICAL(&diagnostics_mux);
+    if (dropped_errors != 0 || dropped_completions != 0) {
+        ESP_LOGE("CANbus", "Queue overflow: lost error events=%" PRIu32
+                 " lost TX completions=%" PRIu32, dropped_errors, dropped_completions);
+        // Never release a pending payload based only on a lost notification.
+    }
 
     ReceivedFrame frame = {};
     int i = 0;
@@ -305,6 +339,7 @@ esp_err_t CANbus::transmit(uint32_t can_id, const uint8_t* payload, size_t size)
     std::memcpy(persistent_payload, payload, size);
     // fills the buffer with the pointer to the persistent payload
     persistent_frame.buffer = persistent_payload;
+    persistent_frame.buffer_len = size;
     persistent_frame.header.id = can_id;
     // fills the persistent twai frame with the format and id
     persistent_frame.header.ide = false;
@@ -326,5 +361,23 @@ bool CANbus::twai_tx_cb(twai_node_handle_t handle, const twai_tx_done_event_data
     bool success = edata->is_tx_success;
     // send the transmit status, NOT THE SLOT AVAILABILITY
     BaseType_t result = xQueueSendFromISR(bus->transmit_status, &success, &task_woken);
+    if (result != pdPASS) {
+        portENTER_CRITICAL_ISR(&bus->diagnostics_mux);
+        bus->completion_queue_drops++;
+        portEXIT_CRITICAL_ISR(&bus->diagnostics_mux);
+    }
+    return task_woken == pdTRUE;
+}
+bool CANbus::twai_error_cb(twai_node_handle_t handle, const twai_error_event_data_t* edata, void* user_ctx){
+    CANbus *bus = static_cast<CANbus *>(user_ctx);
+    BaseType_t task_woken = pdFALSE;
+    twai_error_flags_t err = edata->err_flags;
+    // Copy the error flags; logging happens later in update(), outside the ISR.
+    BaseType_t result = xQueueSendFromISR(bus->transmit_error, &err, &task_woken);
+    if (result != pdPASS) {
+        portENTER_CRITICAL_ISR(&bus->diagnostics_mux);
+        bus->error_queue_drops++;
+        portEXIT_CRITICAL_ISR(&bus->diagnostics_mux);
+    }
     return task_woken == pdTRUE;
 }
