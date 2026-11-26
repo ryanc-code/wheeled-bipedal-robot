@@ -57,7 +57,7 @@ bool CANbus::twai_rx_cb(twai_node_handle_t handle, const twai_rx_done_event_data
 }
 
 // Getter for the rx queue drops, returns a snapshot of the current number of drops
-uint32_t CANbus::getRxQueueDrops() const
+uint32_t CANbus::getRxQueueDrops()
 {
     portENTER_CRITICAL(&diagnostics_mux);
     uint32_t snapshot = rx_queue_drops;
@@ -173,7 +173,7 @@ esp_err_t CANbus::begin(gpio_num_t TX_GPIO, gpio_num_t RX_GPIO, int BAUDRATE)
     return ESP_OK;
 }
 
-// Decode the node_id
+// decodes the node id and command bits, then checkms if the motor exists and calls the motors own handle_frame function
 void CANbus::route_frame(const ReceivedFrame &frame)
 {
     // rejects extended id, remote. and payloads greater than 8
@@ -214,12 +214,14 @@ void CANbus::update()
     bool is_transmitted;
     // Only if anything has been transmitted to the transmit status, run the check for what it is
     if (xQueueReceive(transmit_status, &is_transmitted, 0) == pdTRUE){
-        // if transmit is succes, and the persistent_frame was filled, then that means the slot has become available
-        if (is_transmitted == true && persistent_frame_filled == true) {
-            persistent_frame_filled = false;
+        // if transmit is succes, and then that means the state should be set to successful,
+        // then that means the slot has become available, so when takeTxResult consumes the result it should be set back to available
+        if (is_transmitted == true && tx_state == TxState::Pending) {
+            tx_state = TxState::Succeeded;
         }
-        if (is_transmitted == false && persistent_frame_filled == true) {
-            persistent_frame_filled = false;
+        if (is_transmitted == false && tx_state == TxState::Pending) {
+            // if the transmit result failed, and the tx_state was in pending, then that means the overall transmission failed
+            tx_state = TxState::Failed;
             ESP_LOGE("CANbus", "Transmit failed");
             // increase the counter for failed transmits
             tx_failed_completions++;
@@ -247,6 +249,27 @@ void CANbus::update()
     return;
 }
 
+//this method exposes the cb result from twai_tx_cb to an application {
+bool CANbus::takeTxResult(bool &success) {
+    // if the txstate is currently available or pending, then there is no result to take, so the function returns false
+    if (tx_state != TxState::Succeeded && tx_state != TxState::Failed) {
+        return false;
+    }
+    // only if there actually a result to take, then take the result into success
+    if (tx_state == TxState::Succeeded){
+        success = true;
+    }
+    else {
+        success = false;
+    }
+    // if the result has been consumed, reset the state to available (ready for the next frame)
+    // so this function should be called AFTER update has updated the tx_state with any new data from the twai_tx_cb
+    tx_state = TxState::Available;
+    return true; // the function successfully consumed new data
+
+}
+
+
 // Transmit function, that takes the generated can id and payload from the actuator object, 
 // Marks the payload slot as full and calls twai_node_transmit
 // ERROR RETURN MEANINGS:
@@ -267,7 +290,7 @@ esp_err_t CANbus::transmit(uint32_t can_id, const uint8_t* payload, size_t size)
         return ESP_ERR_INVALID_ARG;
     }
     // Guards against a transmit while a command still hasn't been sent
-    if (persistent_frame_filled == true)
+    if (tx_state != TxState::Available)
     {   
         //increase the tx_busy counter
         tx_busy_rejections++;
@@ -287,12 +310,11 @@ esp_err_t CANbus::transmit(uint32_t can_id, const uint8_t* payload, size_t size)
     persistent_frame.header.ide = false;
     persistent_frame.header.rtr = false;
     persistent_frame.header.dlc = size;
-    persistent_frame.buffer_len = size;
-    persistent_frame_filled = true;
+    tx_state = TxState::Pending;
     esp_err_t result = twai_node_transmit(node_handle, &persistent_frame, 0);
     if (result != ESP_OK) {
         // reset slot availability if transmit is not accepted
-        persistent_frame_filled = false;
+        tx_state = TxState::Available;
     }
     return result;
 }

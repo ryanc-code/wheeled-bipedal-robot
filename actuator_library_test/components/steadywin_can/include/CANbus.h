@@ -26,11 +26,26 @@ class CANbus {
             twai_frame_header_t header;
             uint8_t data[8];
         };
-    
+        struct TxSlot {
+            twai_frame_t frame = {};
+            uint8_t payload[8] = {};
+            bool occupied = false;
+        };
+        // this is how many persistent slots are available for the bus to write to
+        // this amount matters because this will store torque commands -> if they get old, then they will be incorrect
+        static constexpr size_t TX_SLOT_COUNT = 2;
+        TxSlot tx_slots[2];
         // persistent payload slot for CAN frame data
         twai_frame_t persistent_frame = {};
-        bool persistent_frame_filled = false;
         uint8_t persistent_payload[8] = {};
+        // this tracks the enum state for the current single slot design
+        enum class TxState {
+            Available,
+            Pending,
+            Succeeded,
+            Failed,
+        };
+        TxState tx_state = TxState::Available;
         // This is the queue handle
         QueueHandle_t rx_queue = nullptr;
         QueueHandle_t transmit_status = nullptr;
@@ -46,7 +61,9 @@ class CANbus {
         esp_err_t begin(gpio_num_t TX_GPIO, gpio_num_t RX_GPIO, int BAUDRATE);
         void update();
         esp_err_t transmit(uint32_t can_id, const uint8_t* payload, size_t size);
-        uint32_t getRxQueueDrops() const;
+        uint32_t getRxQueueDrops();
         uint32_t getTxBusyRejections() const;
         uint32_t getTxFailedCompletions() const;
+        // this method exposes the cb result from twai_tx_cb to an application
+        bool takeTxResult(bool& success);
 };

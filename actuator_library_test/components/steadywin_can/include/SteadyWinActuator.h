@@ -20,8 +20,8 @@ class SteadyWinActuator {
         float fet_temp = 0.0f; // deg C
         float Iq_setpoint = 0.0f; // the target current (amps) the driver is trying to achieve
         float Iq_measured = 0.0f;
-        int health;
-        int last_reported_health;
+        int health; // this is the actual health verified with heartbeat
+        int last_reported_health = -1;
         struct FeedbackStatus {
             bool received = false;
             uint64_t last_received_us = 0;
