@@ -5,6 +5,23 @@
 #include "freertos/task.h"
 #include "esp_timer.h"
 
+
+enum class TorqueBenchTestState{
+    REQUEST_IDLE,
+    WAIT_IDLE,
+    CONFIRM_IDLE,
+    REQUEST_CLOSED_CONTROL,
+    WAIT_CLOSED_CONTROL,
+    CONFIRM_CLOSED_CONTROL,
+    ISSUE_TORQUE_COMMAND,
+    ISSUE_ZERO_TORQUE_COMMAND,
+    CONFIRM_TORQUE_COMMAND,
+    CONFIRM_ZERO_TORQUE_COMMAND,
+    DONE,
+    LATCHED_FAULT
+};
+
+// this allows you to change 
 struct ReportingOptions
 {
     bool health = true;
@@ -15,6 +32,7 @@ struct ReportingOptions
     uint32_t diagnostic_frequency_us = 10000000;
 };
 
+// This contains the parameters required for the reporting functions
 struct ReportingState
 {
     uint64_t can_last_report_us = 0;
@@ -24,6 +42,47 @@ struct ReportingState
     uint32_t can_previous_tx_failed_completions = 0;
     uint64_t last_telemetry_log_us = 0;
 };
+
+// This contains the variables used in the command tracker function,
+struct CommandTracker
+{
+    // timeout_us and max_retries should be set according to what type of command is being sent
+    // statechange/watchdog commands should be retried multiple times, and have a longer timout
+    // torque commands should be retried max twice, timelimit depends also on watchdog
+    uint64_t started_us; // This is when the command was first sent
+    uint64_t timeout_us; // This is a constant that is passed in, so the command tracker knows when to stop retrying
+    unsigned attempts_accepted; // This is how many attemps have been accepted by the transmit function
+    unsigned max_retries; // This is the max amount of retries
+    bool active; // This flag allows us to verify if a tracker is inactive (the first issue of the command should set the timeout and max tries)
+    //or if it is already being tracked, and the issue command is a retry
+    bool start(uint64_t now_us, TorqueBenchTestState state) {
+    active = false;
+
+    switch (state) {
+        case TorqueBenchTestState::REQUEST_IDLE:
+        case TorqueBenchTestState::REQUEST_CLOSED_CONTROL:
+            timeout_us = 200'000;
+            max_retries = 3;
+            break;
+
+        case TorqueBenchTestState::ISSUE_TORQUE_COMMAND:
+        case TorqueBenchTestState::ISSUE_ZERO_TORQUE_COMMAND:
+            timeout_us = 50'000;
+            max_retries = 1;
+            break;
+
+        default:
+            return false;
+    }
+
+    started_us = now_us;
+    attempts_accepted = 0;
+    active = true;
+    return true;
+    }
+};
+
+
 
 // This function is responsible for reporting the health of a specified motor object
 void reportTelem(SteadyWinActuator *motor, uint64_t now_us, const ReportingOptions &options, ReportingState &state)
@@ -129,20 +188,7 @@ void reportCanDiagnostics(CANbus *bus, uint64_t now_us, const ReportingOptions &
     state.can_last_report_us = now_us;
 }
 
-enum class TorqueBenchTestState{
-    REQUEST_IDLE,
-    WAIT_IDLE,
-    CONFIRM_IDLE,
-    REQUEST_CLOSED_CONTROL,
-    WAIT_CLOSED_CONTROL,
-    CONFIRM_CLOSED_CONTROL,
-    ISSUE_TORQUE_COMMAND,
-    ISSUE_ZERO_TORQUE_COMMAND,
-    CONFIRM_TORQUE_COMMAND,
-    CONFIRM_ZERO_TORQUE_COMMAND,
-    DONE,
-    LATCHED_FAULT
-};
+
 
 uint64_t timeoutForState(TorqueBenchTestState state)
 {
@@ -181,6 +227,46 @@ uint64_t timeoutForState(TorqueBenchTestState state)
     return 0;
 }
 
+
+// returning false means it's still waiting for a tx result, true means a tx result has been exposed
+bool trackCommand(CANbus& bus, CommandTracker& tracker_params, TorqueBenchTestState& torque_test_state, TorqueBenchTestState retry_state, TorqueBenchTestState next_state, uint64_t now_us) {
+    // if the current command has exceeded the deadline, enter latched_fault state
+    // NOTE, this does not release the slot. This is because in the case where it times out, it goes into the faulted state that keep calling take_tx_result
+    if (now_us - tracker_params.started_us >= tracker_params.timeout_us){
+        torque_test_state = TorqueBenchTestState::LATCHED_FAULT;
+        // Set the active flag to false 
+        tracker_params.active = false;
+        return true;
+    }
+    bool transmit_success = false;
+    // if transmit has not been confirmed to be successful, skip to the next loop
+    if (!bus.takeTxResult(transmit_success)) {
+        // return false to report that tx resul has not yet been exposed
+        return false;
+    }
+    // if transmit failed, check if max retries have been reached
+    if (!transmit_success) {
+        if (tracker_params.attempts_accepted < 1 + tracker_params.max_retries) {
+            // if not, then issue the command again (go back to the issue branch)
+            // this branch should not reset the commandTracker state, as no NEW state has been issued
+            torque_test_state = retry_state;
+        }
+        else {
+            // if transmit failed and max tries reached, enable to fault state
+            torque_test_state = TorqueBenchTestState::LATCHED_FAULT;
+            tracker_params.active = false;
+        }
+
+    } else {
+        // if transmit succesful, continue to next state
+        torque_test_state = next_state;
+        // reset the slot1_tracker to false state, signifying the next issue command branch should initialize it
+        tracker_params.active = false;
+    }
+    
+    return true;
+}
+
 extern "C" void app_main(void)
 {
     CANbus bus;
@@ -196,7 +282,7 @@ extern "C" void app_main(void)
     const uint64_t heartbeat_deadline = 500'000; // Startup allowance; ongoing freshness is checked by isHealthy().
     const uint64_t torque_period_us = 20'000; // 50 Hz; drive watchdog must allow this interval.
     uint64_t last_torque_sent_us = 0;
-    bool heartbeat_seen = false;
+    bool heartbeat_seen = false; 
     bool register_result = bus.register_motor(motor1);
     ESP_LOGI("TEST", "Register node 1: %s", register_result ? "PASS" : "FAIL");
     if (!register_result) {
@@ -208,11 +294,15 @@ extern "C" void app_main(void)
         ESP_LOGE("APP", "CAN initialization failed: %s", esp_err_to_name(begin_result));
         return;
     }
+    // This tracks how long the bench_test itself has been in a certain state
     uint64_t state_started_us = static_cast<uint64_t>(esp_timer_get_time());
+    // Initialize variables
     const uint64_t heartbeat_start = state_started_us;
     bool test_done = false;
     bool logged_stop = false;
     bool logged_fault = false;
+    // This is the tracker used by trackCommand for slot 1
+    CommandTracker slot1_tracker = {};
     while (true)
     {
         bus.update();
@@ -233,7 +323,20 @@ extern "C" void app_main(void)
         }
         switch (bench_test_state) {
             case TorqueBenchTestState::REQUEST_IDLE: {
-        // Handle what happens when the application requests for an idle state
+                // if this the tracker is not yet active, that means the issue branch should call start to initialize the params
+                if (!slot1_tracker.active &&
+                    !slot1_tracker.start(now_us, bench_test_state)) {
+                    bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
+                    break;
+                }
+                // check to see if the dead line has been exceeded before submitting -> not just when waiting for a tx result
+                if (now_us - slot1_tracker.started_us >= slot1_tracker.timeout_us) {
+                    slot1_tracker.active = false;
+                    bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
+                    break;
+                }
+                
+                // Handle what happens when the application requests for an idle state
                 esp_err_t request_result = motor1.requestIdle();
                 if (request_result == STEADYWIN_ERR_TX_SLOT_BUSY) {
                     break;
@@ -246,25 +349,19 @@ extern "C" void app_main(void)
                 }
 
                 ESP_LOGI("COMMAND", "Motor 1 idle request accepted for transmission");
+                // if the request was accepted, increment the slot1_tracker.attempts_accepted
+                slot1_tracker.attempts_accepted++;
                 // confirm that the tx command for requested state is confirmed, also need to confirm through heartbeat that the axis state has changed
                 bench_test_state = TorqueBenchTestState::WAIT_IDLE;
                 state_started_us = now_us;
                 break;
             }
             case TorqueBenchTestState::WAIT_IDLE: {
-        // Handle what happens when the application requests for an idle state
-                bool transmit_success = false;
-                // if transmit has not been confirmed to be successful, skip to the next loop
-                if (!bus.takeTxResult(transmit_success)) {
+                //if trackCommand returns false, that means no tx result has been exposed
+                if (!trackCommand(bus, slot1_tracker, bench_test_state, TorqueBenchTestState::REQUEST_IDLE, TorqueBenchTestState::CONFIRM_IDLE, now_us)){
                     break;
                 }
-                // if transmit failed, set the state to latched_fault
-                if (!transmit_success) {
-                    bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
-                    break;
-                }
-                // confirm that the tx command for requested state is confirmed, also need to confirm through heartbeat that the axis state has changed
-                bench_test_state = TorqueBenchTestState::CONFIRM_IDLE;
+                // If trackCommand returns true, that means a state has been changed. in which case, reset the state_started_us timer
                 state_started_us = now_us;
                 break;
             }
@@ -291,7 +388,18 @@ extern "C" void app_main(void)
                 if (!motor1.isHealthy(now_us)) {
                     break;
                 }
-        // Handle what happens when the application requests for an idle state
+                // if this the tracker is not yet active, that means the issue branch should call start to initialize the params
+                if (!slot1_tracker.active &&
+                    !slot1_tracker.start(now_us, bench_test_state)) {
+                    bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
+                    break;
+                }
+                if (now_us - slot1_tracker.started_us >= slot1_tracker.timeout_us) {
+                    slot1_tracker.active = false;
+                    bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
+                    break;
+                }
+                // Handle what happens when the application requests for an closed state
                 esp_err_t request_result = motor1.requestClosedControl();
                 if (request_result == STEADYWIN_ERR_TX_SLOT_BUSY) {
                     break;
@@ -304,23 +412,18 @@ extern "C" void app_main(void)
                 }
 
                 ESP_LOGI("COMMAND", "Motor 1 closed request accepted for transmission");
+                slot1_tracker.attempts_accepted++;
                 // confirm that the tx command for requested state is confirmed, also need to confirm through heartbeat that the axis state has changed
                 bench_test_state = TorqueBenchTestState::WAIT_CLOSED_CONTROL;
                 state_started_us = now_us;
                 break;
             }
             case TorqueBenchTestState::WAIT_CLOSED_CONTROL:{
-                bool transmit_success = false;
-                // if transmit has not been confirmed to be successful, skip to the next loop
-                if (!bus.takeTxResult(transmit_success)) {
+                //if trackCommand returns false, that means no tx result has been exposed
+                if (!trackCommand(bus, slot1_tracker, bench_test_state, TorqueBenchTestState::REQUEST_CLOSED_CONTROL, TorqueBenchTestState::CONFIRM_CLOSED_CONTROL, now_us)){
                     break;
                 }
-                // if transmit failed, set the state to latched_fault
-                if (!transmit_success) {
-                    bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
-                    break;
-                }
-                bench_test_state = TorqueBenchTestState::CONFIRM_CLOSED_CONTROL;
+                // If trackCommand returns true, that means a state has been changed. in which case, reset the state_started_us timer
                 state_started_us = now_us;
                 break;
             }
@@ -347,15 +450,35 @@ extern "C" void app_main(void)
                     bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
                     break;
                 }
+                // if the current active torque commands have exceeded the desired length of the torque test, switch to zero torque command
                 if (now_us - torque_started >= torque_test_time) {
                     test_done = true;
+                    slot1_tracker.active = false; // Abandon the old tracker, issue zero is a new command
                     bench_test_state = TorqueBenchTestState::ISSUE_ZERO_TORQUE_COMMAND;
                     state_started_us = now_us;
                     break;
                 }
-                if (last_torque_sent_us != 0 && now_us - last_torque_sent_us < torque_period_us) {
+
+                // Pace new commands only. An active tracker means this is a retry.
+                if (!slot1_tracker.active &&
+                    last_torque_sent_us != 0 &&
+                    now_us - last_torque_sent_us < torque_period_us) {
                     break;
                 }
+                // if it passed those guards, then it must be a regular torque issue 
+                // Check if slot1_tracker is active, and call start if not
+                if (!slot1_tracker.active &&
+                    !slot1_tracker.start(now_us, bench_test_state)) {
+                    bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
+                    break;
+                }
+                // check the deadline before issuing
+                if (now_us - slot1_tracker.started_us >= slot1_tracker.timeout_us) {
+                    slot1_tracker.active = false;
+                    bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
+                    break;
+                }
+                
                 // so if we trace the setTorqueNm function it goes:
                 // setTorqueNm calls bus.transmit, which immediately checks if the commanded torque is valid
                 // then, bus.transmit can return either STEADYWIN_ERR_TX_SLOT_BUSY, indicating the persistent slot is full
@@ -383,10 +506,11 @@ extern "C" void app_main(void)
                         bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
                         break;
                     case ESP_OK:
+                        last_torque_sent_us = now_us; // update the last torque sent timestamp, this is for throttling torque commands
                         // should update BenchTestState to CONFIRM_COMMAND
+                        slot1_tracker.attempts_accepted++;
                         state_started_us = now_us;
                         bench_test_state = TorqueBenchTestState::CONFIRM_TORQUE_COMMAND;
-                        last_torque_sent_us = now_us;
                         break;
                     default:
                         ESP_LOGE("TEST", "Invalid setting: %s", esp_err_to_name(torque_command_result));
@@ -396,6 +520,18 @@ extern "C" void app_main(void)
                 break;
             }
             case TorqueBenchTestState::ISSUE_ZERO_TORQUE_COMMAND:{
+                // Check if slot1_tracker is active, and call start if not
+                if (!slot1_tracker.active &&
+                    !slot1_tracker.start(now_us, bench_test_state)) {
+                    bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
+                    break;
+                }
+                // check the deadline before issuing
+                if (now_us - slot1_tracker.started_us >= slot1_tracker.timeout_us) {
+                    slot1_tracker.active = false;
+                    bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
+                    break;
+                }
                 esp_err_t torque_command_result;
                 torque_command_result = motor1.setTorqueNm(0.0);
                 // ESP_LOGI("TEST", "Closed control, 0.0 nM setpoint: %s", esp_err_to_name(torque_command_result));
@@ -413,6 +549,7 @@ extern "C" void app_main(void)
                         // should update BenchTestState to CONFIRM_COMMAND
                         state_started_us = now_us;
                         bench_test_state = TorqueBenchTestState::CONFIRM_ZERO_TORQUE_COMMAND;
+                        slot1_tracker.attempts_accepted++;
                         break;
                     default:
                         ESP_LOGE("TEST", "Invalid setting: %s", esp_err_to_name(torque_command_result));
@@ -422,48 +559,31 @@ extern "C" void app_main(void)
                 break;
             }
             case TorqueBenchTestState::CONFIRM_ZERO_TORQUE_COMMAND:{
-                bool transmit_success = false;
-                if (!bus.takeTxResult(transmit_success)) {
-                    // this means that no tx result has been exposed yet
-                    break;
-                }
-                if (!transmit_success) {
-                    ESP_LOGE("TEST", "Torque Transmission failed");
-                    bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
-                    break;
-                }
-                state_started_us = now_us;
-                // once we have confirmed that torque has been zero, choose to either
+                // If we confirm that torque has been zero, choose the next state to either be:
                 // shut down if test is done, or start up if test is not done
+                TorqueBenchTestState next_state;
                 if (test_done) {
-                    bench_test_state = TorqueBenchTestState::REQUEST_IDLE;
+                    next_state = TorqueBenchTestState::REQUEST_IDLE;
                 } else {
-                    bench_test_state = TorqueBenchTestState::REQUEST_CLOSED_CONTROL;
+                    next_state = TorqueBenchTestState::REQUEST_CLOSED_CONTROL;
                 }
+                if (!trackCommand(bus, slot1_tracker, bench_test_state, TorqueBenchTestState::ISSUE_ZERO_TORQUE_COMMAND, next_state, now_us)){
+                    break;
+                }
+                // If trackCommand returns true, that means a state has been changed. in which case, reset the state_started_us timer
+                state_started_us = now_us;
                 break;
             }
             case TorqueBenchTestState::CONFIRM_TORQUE_COMMAND:{
-                bool transmit_success = false;
-                if (!bus.takeTxResult(transmit_success)) {
-                    // this means that no tx result has been exposed yet
+                // check if test is done to decide what the next command should be
+                if (!trackCommand(bus, slot1_tracker, bench_test_state, 
+                    TorqueBenchTestState::ISSUE_TORQUE_COMMAND, // Retry
+                    TorqueBenchTestState::ISSUE_TORQUE_COMMAND, // Success
+                    now_us)){
                     break;
                 }
-                if (!transmit_success) {
-                    ESP_LOGE("TEST", "Torque Transmission failed");
-                    bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
-                    break;
-                }
+                // If trackCommand returns true, that means a state has been changed. in which case, reset the state_started_us timer
                 state_started_us = now_us;
-                if (!test_done && (now_us - torque_started > torque_test_time)) {
-                    // confirm that test is done, than enter the issue_zero_torque branch, which would
-                    // then go into shutdown because test_done = true
-                    test_done = true;
-                    bench_test_state = TorqueBenchTestState::ISSUE_ZERO_TORQUE_COMMAND;
-                } else {
-
-                    bench_test_state = TorqueBenchTestState::ISSUE_TORQUE_COMMAND;
-
-                }
                 break;
             }
             case TorqueBenchTestState::LATCHED_FAULT:{
