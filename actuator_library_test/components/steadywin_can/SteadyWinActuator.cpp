@@ -51,6 +51,11 @@ float SteadyWinActuator::getIqMeasuredA() const
     return Iq_measured;
 }
 
+float SteadyWinActuator::getWatchdogTimeout() const
+{
+    return watchdog_timeout;
+}
+
 bool SteadyWinActuator::isHeartbeatFresh(uint64_t current_us) const
 {
     return heartbeat.isFresh(current_us, timeout_us);
@@ -70,6 +75,15 @@ bool SteadyWinActuator::isTemperatureFresh(uint64_t current_us) const
 bool SteadyWinActuator::isIqFresh(uint64_t current_us) const
 {
     return iq.isFresh(current_us, 50000);
+}
+bool SteadyWinActuator::isWatchdogFresh(uint64_t current_us) const
+{
+    return wt.isFresh(current_us, 50000);
+}
+
+bool SteadyWinActuator::hasWatchdogTimeoutSince(uint64_t request_started_us) const
+{
+    return wt.received && wt.last_received_us >= request_started_us;
 }
 
 uint8_t SteadyWinActuator::getAxisState() const
@@ -153,6 +167,27 @@ void SteadyWinActuator::handle_frame(uint8_t command, const uint8_t *data, uint8
         iq.markReceived(received_at_us);
         break;
     }
+    // TxSdo: motor-to-host parameter response (requests use RxSdo, 0x04).
+    case 0x05:
+    {
+        // extract the endpoint, which represents a specific parameter type
+        uint16_t endpoint_id = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
+        switch (endpoint_id){
+            case 153: {
+                float watchdog_timeout_;
+                std::memcpy(&watchdog_timeout_, &data[4], sizeof(watchdog_timeout));
+                if (!std::isfinite(watchdog_timeout_) || watchdog_timeout_ < 0.0f)
+                {
+                    return;
+                }
+                watchdog_timeout = watchdog_timeout_;
+                wt.markReceived(received_at_us);
+                break;
+            }
+        }
+        break;
+
+    }
     default:
         break;
     }
@@ -192,4 +227,16 @@ esp_err_t SteadyWinActuator::setTorqueNm(float rotor_torque_nm) const {
     uint32_t can_id = (nodeID << 5) | 0x0E;
     return bus.transmit(can_id, payload, sizeof(payload));
     
+}
+
+esp_err_t SteadyWinActuator::requestParameter(uint16_t endpoint_id) const {
+    uint8_t payload[8] = {
+        0x00,                                      // Read opcode
+        static_cast<uint8_t>(endpoint_id & 0xFF),   // Low byte
+        static_cast<uint8_t>(endpoint_id >> 8),     // High byte
+        0x00,                                      // Reserved
+        0, 0, 0, 0                                 // Unused for read
+    };
+    uint32_t can_id = (static_cast<uint32_t>(nodeID) << 5) | 0x04;
+    return bus.transmit(can_id, payload, sizeof(payload));
 }

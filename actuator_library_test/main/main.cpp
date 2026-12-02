@@ -10,6 +10,9 @@ enum class TorqueBenchTestState{
     REQUEST_IDLE,
     WAIT_IDLE,
     CONFIRM_IDLE,
+    REQUEST_WATCHDOG,
+    WAIT_WATCHDOG_TX,
+    READ_WATCHDOG,
     REQUEST_CLOSED_CONTROL,
     WAIT_CLOSED_CONTROL,
     CONFIRM_CLOSED_CONTROL,
@@ -61,6 +64,7 @@ struct CommandTracker
     switch (state) {
         case TorqueBenchTestState::REQUEST_IDLE:
         case TorqueBenchTestState::REQUEST_CLOSED_CONTROL:
+        case TorqueBenchTestState::REQUEST_WATCHDOG:
             timeout_us = 200'000;
             max_retries = 3;
             break;
@@ -200,6 +204,11 @@ uint64_t timeoutForState(TorqueBenchTestState state)
 
         case TorqueBenchTestState::CONFIRM_IDLE:
             return 500'000;   // 500 ms
+        case TorqueBenchTestState::REQUEST_WATCHDOG:
+        case TorqueBenchTestState::WAIT_WATCHDOG_TX:
+            return 300'000;   // TX tracker also enforces its shared retry deadline.
+        case TorqueBenchTestState::READ_WATCHDOG:
+            return 200'000;   // Response wait after successful TX.
         case TorqueBenchTestState::REQUEST_CLOSED_CONTROL:
             return 100'000;   // 100 ms
 
@@ -301,6 +310,8 @@ extern "C" void app_main(void)
     bool test_done = false;
     bool logged_stop = false;
     bool logged_fault = false;
+    uint64_t watchdog_request_started_us = 0;
+
     // This is the tracker used by trackCommand for slot 1
     CommandTracker slot1_tracker = {};
     while (true)
@@ -379,10 +390,65 @@ extern "C" void app_main(void)
                 // if axis state is succesfully changed, change state
                 state_started_us = now_us;
                 if (!test_done) {
-                    bench_test_state = TorqueBenchTestState::ISSUE_ZERO_TORQUE_COMMAND;
+                    bench_test_state = TorqueBenchTestState::REQUEST_WATCHDOG;
                 } else {
                     bench_test_state = TorqueBenchTestState::DONE;
                 }
+                break;
+            }
+            case TorqueBenchTestState::REQUEST_WATCHDOG:
+            {
+                // if this the tracker is not yet active, that means the issue branch should call start to initialize the params
+                if (!slot1_tracker.active &&
+                    !slot1_tracker.start(now_us, bench_test_state)) {
+                    bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
+                    break;
+                }
+                if (now_us - slot1_tracker.started_us >= slot1_tracker.timeout_us) {
+                    slot1_tracker.active = false;
+                    bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
+                    break;
+                }
+                // request watchdog_timeout endpoint
+                esp_err_t request_result = motor1.requestParameter(153);
+                if (request_result == STEADYWIN_ERR_TX_SLOT_BUSY) {
+                    break;
+                }
+                if (request_result != ESP_OK)
+                {
+                    ESP_LOGE("COMMAND", "Motor 1 watchdog_timeout request rejected: %s", esp_err_to_name(request_result));
+                    bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
+                    break;
+                }
+
+                ESP_LOGI("COMMAND", "Motor 1 watchdog_timeout request  accepted for transmission");
+                // Keep the first accepted request's timestamp across TX retries.
+                if (slot1_tracker.attempts_accepted == 0) {
+                    watchdog_request_started_us = now_us;
+                }
+                slot1_tracker.attempts_accepted++;
+                bench_test_state = TorqueBenchTestState::WAIT_WATCHDOG_TX;
+                state_started_us = now_us;
+                break;
+            }
+            case TorqueBenchTestState::WAIT_WATCHDOG_TX: {
+                // Consume completion and release the slot before waiting for the value.
+                if (!trackCommand(bus, slot1_tracker, bench_test_state, TorqueBenchTestState::REQUEST_WATCHDOG, TorqueBenchTestState::READ_WATCHDOG, now_us)){
+                    break;
+                }
+                state_started_us = now_us;
+                break;
+            }
+            case TorqueBenchTestState::READ_WATCHDOG: {
+                // A response received during WAIT_WATCHDOG_TX is also valid.
+                // timeoutForState handles a missing response without issuing more commands.
+                if (!motor1.hasWatchdogTimeoutSince(watchdog_request_started_us)) {
+                    break;
+                }
+                ESP_LOGI("COMMAND", "Motor 1 watchdog timeout read: %.3f s",
+                         static_cast<double>(motor1.getWatchdogTimeout()));
+                bench_test_state = TorqueBenchTestState::ISSUE_ZERO_TORQUE_COMMAND;
+                state_started_us = now_us;
                 break;
             }
             case TorqueBenchTestState::REQUEST_CLOSED_CONTROL:{

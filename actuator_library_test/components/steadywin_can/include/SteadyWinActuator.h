@@ -20,6 +20,8 @@ class SteadyWinActuator {
         float fet_temp = 0.0f; // deg C
         float Iq_setpoint = 0.0f; // the target current (amps) the driver is trying to achieve
         float Iq_measured = 0.0f;
+        float watchdog_timeout = 0.0f;
+        bool watchdog_enabled = false;
         int health; // this is the actual health verified with heartbeat
         int last_reported_health = -1;
         struct FeedbackStatus {
@@ -42,6 +44,7 @@ class SteadyWinActuator {
         FeedbackStatus encoder;
         FeedbackStatus temperature;
         FeedbackStatus iq;
+        FeedbackStatus wt; // watchdog timeout
     
 
     public:
@@ -58,15 +61,19 @@ class SteadyWinActuator {
         float getFetTemp() const;
         float getIqSetpointA() const;
         float getIqMeasuredA() const;
+        float getWatchdogTimeout() const;
         uint8_t getAxisState() const;
         esp_err_t requestIdle() const;
         esp_err_t requestClosedControl() const;
         esp_err_t setTorqueNm(float rotor_torque_nm) const;
+        esp_err_t requestParameter(uint16_t endpoint_id) const;
 
         bool isEncoderFresh(uint64_t current_us) const;
         bool isTemperatureFresh(uint64_t current_us) const;
         bool isIqFresh(uint64_t current_us) const;
         bool isHeartbeatFresh(uint64_t current_us) const;
+        bool isWatchdogFresh(uint64_t current_us) const;
+        bool hasWatchdogTimeoutSince(uint64_t request_started_us) const;
         void handle_frame(uint8_t command, const uint8_t* data, uint8_t length, uint64_t received_at_us);
         bool hasFault() const;
         bool isHealthy(uint64_t now_us) const;
