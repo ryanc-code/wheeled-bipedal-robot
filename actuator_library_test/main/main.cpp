@@ -348,7 +348,8 @@ extern "C" void app_main(void)
                     break;
                 }
 
-                ESP_LOGI("COMMAND", "Motor 1 idle request accepted for transmission");
+                ESP_LOGI("COMMAND", "Motor 1 idle request accepted (%s)",
+                         test_done ? "shutdown" : "startup");
                 // if the request was accepted, increment the slot1_tracker.attempts_accepted
                 slot1_tracker.attempts_accepted++;
                 // confirm that the tx command for requested state is confirmed, also need to confirm through heartbeat that the axis state has changed
@@ -506,6 +507,10 @@ extern "C" void app_main(void)
                         bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
                         break;
                     case ESP_OK:
+                        if (last_torque_sent_us == 0) {
+                            ESP_LOGI("COMMAND", "Motor 1 torque stream starting: %.3f Nm (accepted for TX)",
+                                     static_cast<double>(torque_setpoint));
+                        }
                         last_torque_sent_us = now_us; // update the last torque sent timestamp, this is for throttling torque commands
                         // should update BenchTestState to CONFIRM_COMMAND
                         slot1_tracker.attempts_accepted++;
@@ -550,6 +555,8 @@ extern "C" void app_main(void)
                         state_started_us = now_us;
                         bench_test_state = TorqueBenchTestState::CONFIRM_ZERO_TORQUE_COMMAND;
                         slot1_tracker.attempts_accepted++;
+                        ESP_LOGI("COMMAND", "Motor 1 zero torque accepted (%s)",
+                                 test_done ? "shutdown" : "before closed-loop");
                         break;
                     default:
                         ESP_LOGE("TEST", "Invalid setting: %s", esp_err_to_name(torque_command_result));
