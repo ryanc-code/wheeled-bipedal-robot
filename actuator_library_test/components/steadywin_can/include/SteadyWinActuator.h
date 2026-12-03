@@ -6,6 +6,37 @@ class CANbus;
 
 
 class SteadyWinActuator {
+    public:
+        struct FeedbackStatus {
+            bool received = false;
+            uint64_t last_received_us = 0;
+            bool isFresh(uint64_t current_us, uint64_t timeout_us) const {
+                // reject when the frame hasn't been received or impossible circumstances
+                if (!received || current_us < last_received_us) {
+                    return false;
+                }
+                // timeout_us is a private member
+                return (current_us - last_received_us) <= timeout_us;
+            }
+            bool receivedSince(uint64_t request_started_us) const {
+                return received && last_received_us >= request_started_us;
+            }
+            void markReceived(uint64_t received_at_us){
+                received = true;
+                last_received_us = received_at_us;
+            }
+        };
+        // A decoded value and the status of its last valid response.
+        template<typename T>
+        struct FeedbackValue {
+            T value{};
+            FeedbackStatus status;
+            void update(T new_value, uint64_t received_at_us) {
+                value = new_value;
+                status.markReceived(received_at_us);
+            }
+        };
+
     private:
         const uint8_t nodeID;
         CANbus& bus;
@@ -20,31 +51,14 @@ class SteadyWinActuator {
         float fet_temp = 0.0f; // deg C
         float Iq_setpoint = 0.0f; // the target current (amps) the driver is trying to achieve
         float Iq_measured = 0.0f;
-        float watchdog_timeout = 0.0f;
-        bool watchdog_enabled = false;
+        FeedbackValue<float> watchdog_timeout;
+        FeedbackValue<bool> watchdog_enabled;
         int health; // this is the actual health verified with heartbeat
         int last_reported_health = -1;
-        struct FeedbackStatus {
-            bool received = false;
-            uint64_t last_received_us = 0;
-            bool isFresh(uint64_t current_us, uint64_t timeout_us) const {
-                // reject when the frame hasn't been received or impossible circumstances
-                if (!received || current_us < last_received_us) {
-                    return false;
-                }
-                // timeout_us is a private member
-                return (current_us - last_received_us) <= timeout_us;
-            }
-            void markReceived(uint64_t received_at_us){
-                received = true;
-                last_received_us = received_at_us;
-            }
-        };
         FeedbackStatus heartbeat;
         FeedbackStatus encoder;
         FeedbackStatus temperature;
         FeedbackStatus iq;
-        FeedbackStatus wt; // watchdog timeout
     
 
     public:
@@ -62,12 +76,16 @@ class SteadyWinActuator {
         float getIqSetpointA() const;
         float getIqMeasuredA() const;
         float getWatchdogTimeout() const;
+        bool getWatchdogEnabled() const;
+        const FeedbackValue<float>& getWatchdogTimeoutFeedback() const;
+        const FeedbackValue<bool>& getWatchdogEnabledFeedback() const;
         uint8_t getAxisState() const;
         esp_err_t requestIdle() const;
         esp_err_t requestClosedControl() const;
         esp_err_t setTorqueNm(float rotor_torque_nm) const;
         esp_err_t requestParameter(uint16_t endpoint_id) const;
-
+        esp_err_t setFloatParameter(uint16_t endpoint_id, float input) const;
+        esp_err_t setBoolParameter(uint16_t endpoint_id, bool input) const;
         bool isEncoderFresh(uint64_t current_us) const;
         bool isTemperatureFresh(uint64_t current_us) const;
         bool isIqFresh(uint64_t current_us) const;

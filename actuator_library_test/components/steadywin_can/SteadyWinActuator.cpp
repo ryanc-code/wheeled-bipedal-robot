@@ -53,7 +53,22 @@ float SteadyWinActuator::getIqMeasuredA() const
 
 float SteadyWinActuator::getWatchdogTimeout() const
 {
+    return watchdog_timeout.value;
+}
+
+bool SteadyWinActuator::getWatchdogEnabled() const
+{
+    return watchdog_enabled.value;
+}
+
+const SteadyWinActuator::FeedbackValue<float>& SteadyWinActuator::getWatchdogTimeoutFeedback() const
+{
     return watchdog_timeout;
+}
+
+const SteadyWinActuator::FeedbackValue<bool>& SteadyWinActuator::getWatchdogEnabledFeedback() const
+{
+    return watchdog_enabled;
 }
 
 bool SteadyWinActuator::isHeartbeatFresh(uint64_t current_us) const
@@ -78,12 +93,12 @@ bool SteadyWinActuator::isIqFresh(uint64_t current_us) const
 }
 bool SteadyWinActuator::isWatchdogFresh(uint64_t current_us) const
 {
-    return wt.isFresh(current_us, 50000);
+    return watchdog_timeout.status.isFresh(current_us, 50000);
 }
 
 bool SteadyWinActuator::hasWatchdogTimeoutSince(uint64_t request_started_us) const
 {
-    return wt.received && wt.last_received_us >= request_started_us;
+    return watchdog_timeout.status.receivedSince(request_started_us);
 }
 
 uint8_t SteadyWinActuator::getAxisState() const
@@ -175,13 +190,20 @@ void SteadyWinActuator::handle_frame(uint8_t command, const uint8_t *data, uint8
         switch (endpoint_id){
             case 153: {
                 float watchdog_timeout_;
-                std::memcpy(&watchdog_timeout_, &data[4], sizeof(watchdog_timeout));
+                std::memcpy(&watchdog_timeout_, &data[4], sizeof(watchdog_timeout_));
                 if (!std::isfinite(watchdog_timeout_) || watchdog_timeout_ < 0.0f)
                 {
                     return;
                 }
-                watchdog_timeout = watchdog_timeout_;
-                wt.markReceived(received_at_us);
+                watchdog_timeout.update(watchdog_timeout_, received_at_us);
+                break;
+            }
+            case 154: {
+                // Fibre bool occupies one byte; do not interpret the padding as a float.
+                if (data[4] > 1) {
+                    return;
+                }
+                watchdog_enabled.update(data[4] != 0, received_at_us);
                 break;
             }
         }
@@ -237,6 +259,36 @@ esp_err_t SteadyWinActuator::requestParameter(uint16_t endpoint_id) const {
         0x00,                                      // Reserved
         0, 0, 0, 0                                 // Unused for read
     };
+    uint32_t can_id = (static_cast<uint32_t>(nodeID) << 5) | 0x04;
+    return bus.transmit(can_id, payload, sizeof(payload));
+}
+esp_err_t SteadyWinActuator::setFloatParameter(uint16_t endpoint_id, float input) const {
+    if (!std::isfinite(input)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t payload[8] = {
+        0x01,
+        static_cast<uint8_t>(endpoint_id & 0xFF),   // Low byte
+        static_cast<uint8_t>(endpoint_id >> 8),     // High byte
+        0x00,
+        0, 0, 0, 0
+    };
+    // into the last 4 bytes of the payload
+    memcpy(&payload[4], &input, sizeof(input));
+    uint32_t can_id = (static_cast<uint32_t>(nodeID) << 5) | 0x04;
+    return bus.transmit(can_id, payload, sizeof(payload));
+}
+
+esp_err_t SteadyWinActuator::setBoolParameter(uint16_t endpoint_id, bool input) const {
+    uint8_t payload[8] = {
+        0x01,
+        static_cast<uint8_t>(endpoint_id & 0xFF),   // Low byte
+        static_cast<uint8_t>(endpoint_id >> 8),     // High byte
+        0x00,
+        0, 0, 0, 0
+    };
+    // into the last 4 bytes of the payload
+    memcpy(&payload[4], &input, sizeof(input));
     uint32_t can_id = (static_cast<uint32_t>(nodeID) << 5) | 0x04;
     return bus.transmit(can_id, payload, sizeof(payload));
 }
