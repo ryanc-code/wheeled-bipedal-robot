@@ -287,8 +287,23 @@ esp_err_t SteadyWinActuator::setBoolParameter(uint16_t endpoint_id, bool input) 
         0x00,
         0, 0, 0, 0
     };
-    // into the last 4 bytes of the payload
-    memcpy(&payload[4], &input, sizeof(input));
+    // copy the boolean input into the payload buffer 
+    payload[4] = input ? 1 : 0;
+    uint32_t can_id = (static_cast<uint32_t>(nodeID) << 5) | 0x04;
+    return bus.transmit(can_id, payload, sizeof(payload));
+}
+
+// this function sends a payload with the watchdog_feed() endpoint
+esp_err_t SteadyWinActuator::feedWatchdog() const {
+    int16_t endpoint_id = 500;
+    // opcode 1, using endpoint 500 to feed
+    uint8_t payload[8] = {
+        0x01,
+        static_cast<uint8_t>(endpoint_id & 0xFF),   // Low byte
+        static_cast<uint8_t>(endpoint_id >> 8),  
+        0x00,
+        0, 0, 0, 0
+    };
     uint32_t can_id = (static_cast<uint32_t>(nodeID) << 5) | 0x04;
     return bus.transmit(can_id, payload, sizeof(payload));
 }

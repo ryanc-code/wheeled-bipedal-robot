@@ -95,4 +95,5 @@ class SteadyWinActuator {
         void handle_frame(uint8_t command, const uint8_t* data, uint8_t length, uint64_t received_at_us);
         bool hasFault() const;
         bool isHealthy(uint64_t now_us) const;
+        esp_err_t feedWatchdog() const;
 };
