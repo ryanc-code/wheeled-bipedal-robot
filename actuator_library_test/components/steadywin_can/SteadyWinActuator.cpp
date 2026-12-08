@@ -60,6 +60,17 @@ bool SteadyWinActuator::getWatchdogEnabled() const
 {
     return watchdog_enabled.value;
 }
+uint8_t SteadyWinActuator::getControlMode() const
+{
+    return control_mode.value;
+}
+
+uint8_t SteadyWinActuator::getInputMode() const
+{
+    return input_mode.value;
+}
+
+
 
 const SteadyWinActuator::FeedbackValue<float>& SteadyWinActuator::getWatchdogTimeoutFeedback() const
 {
@@ -69,6 +80,16 @@ const SteadyWinActuator::FeedbackValue<float>& SteadyWinActuator::getWatchdogTim
 const SteadyWinActuator::FeedbackValue<bool>& SteadyWinActuator::getWatchdogEnabledFeedback() const
 {
     return watchdog_enabled;
+}
+
+const SteadyWinActuator::FeedbackValue<uint8_t>& SteadyWinActuator::getControlModeFeedback() const
+{
+    return control_mode;
+}
+
+const SteadyWinActuator::FeedbackValue<uint8_t>& SteadyWinActuator::getInputModeFeedback() const
+{
+    return input_mode;
 }
 
 bool SteadyWinActuator::isHeartbeatFresh(uint64_t current_us) const
@@ -91,10 +112,7 @@ bool SteadyWinActuator::isIqFresh(uint64_t current_us) const
 {
     return iq.isFresh(current_us, 50000);
 }
-bool SteadyWinActuator::isWatchdogFresh(uint64_t current_us) const
-{
-    return watchdog_timeout.status.isFresh(current_us, 50000);
-}
+
 
 bool SteadyWinActuator::hasWatchdogTimeoutSince(uint64_t request_started_us) const
 {
@@ -188,6 +206,7 @@ void SteadyWinActuator::handle_frame(uint8_t command, const uint8_t *data, uint8
         // extract the endpoint, which represents a specific parameter type
         uint16_t endpoint_id = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
         switch (endpoint_id){
+            // watchdog timeout
             case 153: {
                 float watchdog_timeout_;
                 std::memcpy(&watchdog_timeout_, &data[4], sizeof(watchdog_timeout_));
@@ -198,12 +217,39 @@ void SteadyWinActuator::handle_frame(uint8_t command, const uint8_t *data, uint8
                 watchdog_timeout.update(watchdog_timeout_, received_at_us);
                 break;
             }
+            // watchdog enable
             case 154: {
                 // Fibre bool occupies one byte; do not interpret the padding as a float.
                 if (data[4] > 1) {
                     return;
                 }
                 watchdog_enabled.update(data[4] != 0, received_at_us);
+                break;
+            }
+            // controlmode
+            case 287:
+            {
+                // should return a uint8_t with the controlmode
+                uint8_t control_mode_;
+                std::memcpy(&control_mode_, &data[4], sizeof(control_mode_));
+                
+                if (!(control_mode_ <= 3 && control_mode_ >= 1) )
+                {
+                    return;
+                }
+                control_mode.update(control_mode_, received_at_us);
+                break;
+        }
+            case 288:
+            {
+                // should return a uint8_t with the controlmode
+                uint8_t input_mode_;
+                std::memcpy(&input_mode_, &data[4], sizeof(input_mode_));
+                if (!(input_mode_ == 0 || input_mode_ == 1 ||input_mode_ == 2 || input_mode_ == 3 || input_mode_ == 5 || input_mode_ == 6 || input_mode_ == 9))
+                {
+                    return;
+                }
+                input_mode.update(input_mode_, received_at_us);
                 break;
             }
         }
@@ -220,6 +266,11 @@ bool SteadyWinActuator::hasFault() const
 {
     return axis_error != 0 ||
            (heartbeat_flags & 0x0F) != 0;
+}
+
+bool SteadyWinActuator::trajectoryDone() const
+{
+    return (heartbeat_flags & 0x80) != 0;
 }
 // Combines isHeartbeatFresh with the fault checking in the actual hearrbeat payload
 bool SteadyWinActuator::isHealthy(uint64_t now_us) const
@@ -240,6 +291,29 @@ esp_err_t SteadyWinActuator::requestClosedControl() const
     return bus.transmit(can_id, payload, sizeof(payload));
 }
 
+esp_err_t SteadyWinActuator::setControlConfig(controlPreset p) const {
+    controlmodeConfig config;
+    // only allow valid control configs
+    switch (p) {
+        case controlPreset::TorquePassthrough:
+            config = TorquePassthrough;
+            break;
+        case controlPreset::TorqueRamp:
+            config = TorqueRamp;
+            break;
+        case controlPreset::PosTrajectory:
+            config = PosTrajectory;
+            break;
+        default:
+            return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t payload[8] = {0x00};
+    memcpy(&payload[0], &config.control_mode, sizeof(config.control_mode));
+    memcpy(&payload[4], &config.input_mode, sizeof(config.input_mode));
+    uint32_t  can_id = (uint32_t(nodeID) << 5) | 0x0B;
+    return bus.transmit(can_id, payload, sizeof(payload));
+}
+
 esp_err_t SteadyWinActuator::setTorqueNm(float rotor_torque_nm) const {
     if (!std::isfinite(rotor_torque_nm)) {
         return ESP_ERR_INVALID_ARG;
@@ -249,6 +323,16 @@ esp_err_t SteadyWinActuator::setTorqueNm(float rotor_torque_nm) const {
     uint32_t can_id = (nodeID << 5) | 0x0E;
     return bus.transmit(can_id, payload, sizeof(payload));
     
+}
+
+esp_err_t SteadyWinActuator::setPosMotorTurns(float motor_turns) const {
+    if (!std::isfinite(motor_turns)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t payload[8] = {};
+    std::memcpy(&payload, &motor_turns, sizeof(motor_turns));
+     uint32_t can_id = (nodeID << 5) | 0x0C;
+    return bus.transmit(can_id, payload, sizeof(payload));
 }
 
 esp_err_t SteadyWinActuator::requestParameter(uint16_t endpoint_id) const {
@@ -304,6 +388,25 @@ esp_err_t SteadyWinActuator::feedWatchdog() const {
         0x00,
         0, 0, 0, 0
     };
+    uint32_t can_id = (static_cast<uint32_t>(nodeID) << 5) | 0x04;
+    return bus.transmit(can_id, payload, sizeof(payload));
+}
+
+esp_err_t SteadyWinActuator::sendEStop() const {
+    uint32_t can_id = (static_cast<uint32_t>(nodeID) << 5) | 0x02;
+    return bus.transmit(can_id, nullptr, 0);
+}
+esp_err_t SteadyWinActuator::clearErrors() const {
+    int16_t endpoint_id = 522;
+    // opcode 1 (function command), using endpoint 522 to clear errors
+    uint8_t payload[8] = {
+        0x01,
+        static_cast<uint8_t>(endpoint_id & 0xFF),   // Low byte
+        static_cast<uint8_t>(endpoint_id >> 8),  
+        0x00,
+        0, 0, 0, 0
+    };
+    // send through SDO 
     uint32_t can_id = (static_cast<uint32_t>(nodeID) << 5) | 0x04;
     return bus.transmit(can_id, payload, sizeof(payload));
 }

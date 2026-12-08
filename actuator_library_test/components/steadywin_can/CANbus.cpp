@@ -320,7 +320,7 @@ esp_err_t CANbus::transmit(uint32_t can_id, const uint8_t* payload, size_t size)
     if (node_handle == nullptr) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (payload == nullptr) {
+    if (payload == nullptr && size != 0) {
         return ESP_ERR_INVALID_ARG;
     }
     // Guards against a transmit while a command still hasn't been sent
@@ -330,13 +330,16 @@ esp_err_t CANbus::transmit(uint32_t can_id, const uint8_t* payload, size_t size)
         tx_busy_rejections++;
         return STEADYWIN_ERR_TX_SLOT_BUSY;
     }
-    if (size > 8 || size == 0) {
+    if (size > 8) {
         return ESP_ERR_INVALID_SIZE;
     }
     if (can_id > 0x7FF) {
         return ESP_ERR_INVALID_ARG;
     }
-    std::memcpy(persistent_payload, payload, size);
+    // memcpy only if size isn't equal to zero. if it is equal to zero, the driver doesn't read the payload anyways
+    if (size != 0) {
+        std::memcpy(persistent_payload, payload, size);
+    }
     // fills the buffer with the pointer to the persistent payload
     persistent_frame.buffer = persistent_payload;
     persistent_frame.buffer_len = size;
@@ -345,6 +348,7 @@ esp_err_t CANbus::transmit(uint32_t can_id, const uint8_t* payload, size_t size)
     persistent_frame.header.ide = false;
     persistent_frame.header.rtr = false;
     persistent_frame.header.dlc = size;
+    ESP_LOG_BUFFER_HEX("TX", persistent_frame.buffer, sizeof(persistent_frame.buffer));
     tx_state = TxState::Pending;
     esp_err_t result = twai_node_transmit(node_handle, &persistent_frame, 0);
     if (result != ESP_OK) {

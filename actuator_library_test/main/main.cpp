@@ -1,5 +1,6 @@
 #include "CANbus.h"
 #include "SteadyWinActuator.h"
+#include "MotorController.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -298,11 +299,13 @@ extern "C" void app_main(void)
     CANbus bus;
     SteadyWinActuator motor1(1, bus);
     SteadyWinActuator motor2(2, bus);
+    // Skeleton only: the bench state machine still owns CAN transactions.
+    [[maybe_unused]] MotorController controller(bus, motor1);
     ReportingOptions options;
     ReportingState reporting_state;
     TorqueBenchTestState bench_test_state = TorqueBenchTestState::REQUEST_IDLE;
 
-    const float torque_setpoint = 0.0f; // First run: verify the complete sequence at zero torque.
+    const float torque_setpoint = -0.15f; // First run: verify the complete sequence at zero torque.
     const uint64_t torque_test_time = 5'000'000; //5000 ms
     uint64_t torque_started = 0;
     const uint64_t heartbeat_deadline = 500'000; // Startup allowance; ongoing freshness is checked by isHealthy().
@@ -334,6 +337,10 @@ extern "C" void app_main(void)
     uint64_t watchdog_request_started_us = 0;
     WatchdogSetting watchdog_setting = WatchdogSetting::TIMEOUT;
 
+    motor1.setControlConfig(SteadyWinActuator::controlPreset::PosTrajectory);
+    motor1.sendEStop();
+    motor1.setPosMotorTurns(3.14);
+    
     // This is the tracker used by trackCommand for slot 1
     CommandTracker slot1_tracker = {};
     while (true)
@@ -349,7 +356,7 @@ extern "C" void app_main(void)
             slot1_tracker.active = false;
             bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
         }
-                    // the loop keeps trying this command until the command times out, time out is set in timeoutForState function
+        // the loop keeps trying this command until the command times out, time out is set in timeoutForState function
         if (timeoutForState(bench_test_state) != 0 && now_us - state_started_us > timeoutForState(bench_test_state)) {
             ESP_LOGE("TEST", "State %u timed out", static_cast<unsigned>(bench_test_state));
             bench_test_state = TorqueBenchTestState::LATCHED_FAULT;
@@ -581,6 +588,7 @@ extern "C" void app_main(void)
                     }
                     ESP_LOGI("COMMAND", "Motor 1 watchdog enabled read: %s",
                              motor1.getWatchdogEnabled() ? "true" : "false");
+                    ESP_LOGI("COMMAND", "Motor 1 set to request_closed_control");
                     // This phase only reads settings; false is a valid response.
                     bench_test_state = TorqueBenchTestState::REQUEST_CLOSED_CONTROL;
                 }
@@ -627,7 +635,7 @@ extern "C" void app_main(void)
             case TorqueBenchTestState::WAIT_FEED_TX: {
                 // Consume completion and release the slot before waiting for the value.
                 watchdog_setting = WatchdogSetting::ENABLED;
-                if (!trackCommand(bus, slot1_tracker, bench_test_state, TorqueBenchTestState::FEED_WATCHDOG, TorqueBenchTestState::ISSUE_TORQUE_COMMAND, now_us)){
+                if (!trackCommand(bus, slot1_tracker, bench_test_state, TorqueBenchTestState::FEED_WATCHDOG, TorqueBenchTestState::ISSUE_WATCHDOG, now_us)){
                     break;
                 }
                 state_started_us = now_us;
@@ -691,7 +699,7 @@ extern "C" void app_main(void)
                 state_started_us = now_us;
                 // start the torque_test timer, so that the motor only applies torque for a set time
                 torque_started = now_us;
-                bench_test_state = TorqueBenchTestState::FEED_WATCHDOG;
+                bench_test_state = TorqueBenchTestState::ISSUE_TORQUE_COMMAND;
                 break;
             }
             case TorqueBenchTestState::ISSUE_TORQUE_COMMAND:{
