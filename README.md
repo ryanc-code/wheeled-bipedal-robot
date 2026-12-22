@@ -4,21 +4,7 @@ Development notes, simulation tools, firmware, and mechanical design optimizatio
 
 The repository currently focuses on two areas, which are balancing a wheeled chassis and designing a four-bar leg linkage. The balancing model treats the chassis as a rigid body above the wheel axle, derived from the cart and pole simulation. The mechanical tools explore wheel travel and actuator torque as the linkage moves.
 
-## Repository guide
 
-
-initial_balancing/
-├── dynamics_derivation.py       # Symbolic equations of motion
-├── simulation.py                # Numerical simulation and animation
-├── interactive_simulation.py    # Plotting interface for controller experiments
-└── balancing_controller/
-    └── balancing_controller.ino # Hardware balancing controller
-mechanical/
-├── README.md                   # Linkage model, workflow, and design records
-├── cad/                        # Screenshots of the initial CAD design
-├── geometric_optimization/
-│   └── optimize_linkage.py      # Four-bar geometry and torque optimization
-└── optimization_records/        # Saved geometry and torque plots
 
 Required packages:
 python -m pip install numpy sympy scipy matplotlib
